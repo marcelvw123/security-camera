@@ -423,6 +423,25 @@ def list_saved_media(folder_key, limit=80):
     return items[:limit]
 
 
+def list_diagnostic_rule_events(limit=40):
+    if not DEBUG_FRAME_DIR.is_dir():
+        return []
+    events = []
+    for path in sorted(DEBUG_FRAME_DIR.glob('candidate_*.json'), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            image = Path(data['image_name']).name
+            if not (DEBUG_FRAME_DIR / image).is_file():
+                continue
+            events.append({'camera': data['camera'], 'rule': data['rule_label'],
+                           'observed_at': data['observed_at'], 'event_id': data['event_id'],
+                           'whatsapp_status': data.get('whatsapp_status', 'not_configured'),
+                           'image_url': '/media/debug_frames/' + image})
+        except (OSError, ValueError, TypeError, KeyError):
+            logging.warning('Unable to read diagnostic event metadata')
+    return events
+
+
 def media_path_for_name(folder_key, filename):
     folder = media_folder_config(folder_key)
     if folder is None:
@@ -462,6 +481,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             )
         if parsed.path == "/api/workers":
             return self.send_json({"workers": APP_STATE.worker_summaries()})
+        if parsed.path == "/api/rule-events":
+            return self.send_json({'events': list_diagnostic_rule_events()})
         if parsed.path == "/api/logs":
             return self.send_json({"text": read_log_tail()})
         if parsed.path == "/api/media":
@@ -1204,6 +1225,12 @@ INDEX_HTML = r"""<!doctype html>
       </section>
 
       <section>
+        <div class="section-head"><h2>Rule Events (Test)</h2><button id="refreshRuleEvents" class="secondary">Refresh</button></div>
+        <div class="status">Diagnostic observations can be incorrect. WhatsApp status describes API processing, not recipient delivery.</div>
+        <div id="ruleEvents" class="clip-list">Loading events...</div>
+      </section>
+
+      <section>
         <div class="section-head">
           <h2>Saved Media</h2>
           <button id="refreshClipsButton" class="secondary">Refresh</button>
@@ -1666,11 +1693,23 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
 
+    async function loadRuleEvents() {
+      try {
+        const response = await fetch('/api/rule-events');
+        if (!response.ok) throw new Error('request failed');
+        const data = await response.json();
+        $('ruleEvents').innerHTML = data.events.length ? data.events.map(event =>
+          `<div><strong>${escapeHtml(event.rule)}</strong> — ${escapeHtml(event.camera)} — ${escapeHtml(new Date(event.observed_at).toLocaleString())} — WhatsApp: ${escapeHtml(event.whatsapp_status)} <a href="${escapeAttribute(event.image_url)}" target="_blank" rel="noopener">View image</a></div>`
+        ).join('') : '<div class="status">No rule events yet.</div>';
+      } catch (_error) { $('ruleEvents').textContent = 'Could not load rule events.'; }
+    }
+
     $("scanButton").addEventListener("click", scanStreams);
     $("manualButton").addEventListener("click", addManualChannel);
     $("uploadButton").addEventListener("click", uploadVideo);
     $("refreshLogsButton").addEventListener("click", loadLogs);
     $("refreshClipsButton").addEventListener("click", () => loadMedia());
+    $("refreshRuleEvents").addEventListener("click", loadRuleEvents);
     document.addEventListener("input", (event) => {
       if (event.target.matches("input")) {
         const streamId = event.target.dataset.sensitivityId;
@@ -1697,9 +1736,11 @@ INDEX_HTML = r"""<!doctype html>
 
     loadDefaults();
     loadLogs();
+    loadRuleEvents();
     loadMedia();
     setInterval(pollWorkers, 3000);
     setInterval(loadLogs, 3000);
+    setInterval(loadRuleEvents, 5000);
   </script>
 </body>
 </html>

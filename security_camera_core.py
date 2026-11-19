@@ -4,6 +4,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from itertools import count
@@ -22,7 +23,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(matplotlib_cache_dir))
 
 import cv2
 from app_config import load_dotenv
-from cloud_upload import upload_clip_async, upload_file_async
+from cloud_upload import CloudUploadConfig, upload_clip_async, upload_file_async
 from gemma_analysis import analyze_clip_with_gemma
 from scenario_detector import SCENARIO_OBJECTS, ScenarioDetector, ScenarioMatch, scenario_relevant_objects
 from video_compat import make_whatsapp_compatible_mp4
@@ -122,6 +123,54 @@ DEFAULT_RECORDING_FPS = int_env("RECORDING_FPS", 20, min_value=1, max_value=60)
 UPLOAD_ON_MOTION = bool_env("UPLOAD_ON_MOTION", False)
 DETECT_DURING_RECORDING = bool_env("DETECT_DURING_RECORDING", False)
 DETECTION_INTERVAL_SECONDS = float_env("DETECTION_INTERVAL_SECONDS", 1.0, min_value=0.0)
+SHADOW_DETECTION_ENABLED = bool_env("SHADOW_DETECTION_ENABLED", False)
+SHADOW_DETECTION_MODEL_FILENAME = os.getenv("SHADOW_DETECTION_MODEL_FILENAME", "").strip() or YOLO_MODEL_FILENAME
+SHADOW_DETECTION_INTERVAL_SECONDS = float_env("SHADOW_DETECTION_INTERVAL_SECONDS", 2.0, min_value=0.25)
+SHADOW_DETECTION_CONFIDENCE = float_env("SHADOW_DETECTION_CONFIDENCE", 0.25, min_value=0.0, max_value=1.0)
+SHADOW_VEHICLE_CONFIDENCE = float_env("SHADOW_VEHICLE_CONFIDENCE", SHADOW_DETECTION_CONFIDENCE, min_value=0.0, max_value=1.0)
+SHADOW_DETECTION_IMAGE_SIZE = int_env("SHADOW_DETECTION_IMAGE_SIZE", 640, min_value=320, max_value=1920)
+SHADOW_DETECTION_MAX_FRAME_AGE_SECONDS = float_env("SHADOW_DETECTION_MAX_FRAME_AGE_SECONDS", 3.0, min_value=0.1)
+SHADOW_DETECTION_MAX_CAMERAS = int_env("SHADOW_DETECTION_MAX_CAMERAS", 4, min_value=1, max_value=16)
+INDEPENDENT_DIAGNOSTIC_CAPTURE = bool_env("INDEPENDENT_DIAGNOSTIC_CAPTURE", False)
+DIAGNOSTIC_CANDIDATES_ENABLED = bool_env("DIAGNOSTIC_CANDIDATES_ENABLED", False)
+DIAGNOSTIC_CANDIDATE_SAVE_FRAMES = bool_env("DIAGNOSTIC_CANDIDATE_SAVE_FRAMES", False)
+DIAGNOSTIC_RULES_ENABLED = bool_env("DIAGNOSTIC_RULES_ENABLED", False)
+DIAGNOSTIC_DISABLE_MOTION_RECORDING = bool_env("DIAGNOSTIC_DISABLE_MOTION_RECORDING", False)
+DIAGNOSTIC_RULES_TIMEZONE = os.getenv("DIAGNOSTIC_RULES_TIMEZONE", "Africa/Johannesburg").strip() or "Africa/Johannesburg"
+VEHICLE_ENTRY_ENABLED = bool_env("VEHICLE_ENTRY_ENABLED", False)
+DIAGNOSTIC_VEHICLE_ALL_HOURS = bool_env("DIAGNOSTIC_VEHICLE_ALL_HOURS", False)
+RULE_WHATSAPP_ENABLED = bool_env("RULE_WHATSAPP_ENABLED", False)
+RULE_ALERT_API_BASE_URL = os.getenv("RULE_ALERT_API_BASE_URL", "").strip()
+RULE_WHATSAPP_DISABLED_RULES = frozenset(value.strip() for value in os.getenv("RULE_WHATSAPP_DISABLED_RULES", "").split(',') if value.strip())
+DIAGNOSTIC_CANDIDATE_UPLOAD_ENABLED = bool_env("DIAGNOSTIC_CANDIDATE_UPLOAD_ENABLED", False)
+DIAGNOSTIC_CANDIDATE_DURABLE_OUTBOX = bool_env("DIAGNOSTIC_CANDIDATE_DURABLE_OUTBOX", False)
+DIAGNOSTIC_OUTBOX_PATH = Path(os.getenv("DIAGNOSTIC_OUTBOX_PATH", "~/SecurityCamera/diagnostic_outbox.sqlite3").strip() or "~/SecurityCamera/diagnostic_outbox.sqlite3").expanduser()
+DIAGNOSTIC_CANDIDATE_CONFIRMATIONS = int_env("DIAGNOSTIC_CANDIDATE_CONFIRMATIONS", 2, min_value=1, max_value=20)
+DIAGNOSTIC_CANDIDATE_MAX_GAP_SECONDS = float_env("DIAGNOSTIC_CANDIDATE_MAX_GAP_SECONDS", 8.0, min_value=0.1)
+DIAGNOSTIC_CANDIDATE_COOLDOWN_SECONDS = float_env("DIAGNOSTIC_CANDIDATE_COOLDOWN_SECONDS", 60.0, min_value=0.1)
+DIAGNOSTIC_CANDIDATE_MAX_AGE_SECONDS = float_env("DIAGNOSTIC_CANDIDATE_MAX_AGE_SECONDS", 8.0, min_value=0.1)
+_shadow_monitor = None
+_shadow_monitor_lock = threading.Lock()
+MAC_VERIFIER_ENABLED = bool_env("MAC_VERIFIER_ENABLED", False)
+MAC_VERIFIER_TWO_STAGE_ENABLED = bool_env("MAC_VERIFIER_TWO_STAGE_ENABLED", False)
+MAC_VERIFIER_PERIODIC_ONE_PERSON_SECONDS = float_env("MAC_VERIFIER_PERIODIC_ONE_PERSON_SECONDS", 10.0, min_value=0.5)
+MAC_VERIFIER_URL = os.getenv("MAC_VERIFIER_URL", "").strip()
+MAC_VERIFIER_TOKEN = os.getenv("MAC_VERIFIER_TOKEN", "").strip()
+MAC_VERIFIER_INTERVAL_SECONDS = float_env("MAC_VERIFIER_INTERVAL_SECONDS", 5.0, min_value=0.5)
+MAC_VERIFIER_TIMEOUT_SECONDS = float_env("MAC_VERIFIER_TIMEOUT_SECONDS", 3.0, min_value=0.1)
+MAC_VERIFIER_MAX_FRAME_AGE_SECONDS = float_env("MAC_VERIFIER_MAX_FRAME_AGE_SECONDS", 8.0, min_value=0.1)
+MAC_VERIFIER_MAX_CAMERAS = int_env("MAC_VERIFIER_MAX_CAMERAS", 4, min_value=1, max_value=16)
+_mac_verifier_monitor = None
+_mac_verifier_monitor_lock = threading.Lock()
+_candidate_observer = None
+_candidate_observer_lock = threading.Lock()
+_diagnostic_event_sender = None
+_diagnostic_outbox = None
+_diagnostic_frame_store = None
+_diagnostic_frame_store_lock = threading.Lock()
+_diagnostic_rule_observer = None
+_diagnostic_rule_observer_lock = threading.Lock()
+_rule_alert_dispatcher = None
 RECORDING_READ_RETRY_SLEEP_SECONDS = float_env("RECORDING_READ_RETRY_SLEEP_SECONDS", 0.05, min_value=0.0)
 DEBUG_FRAMES_CONTAINER = os.getenv("DEBUG_FRAMES_CONTAINER", "debugframes").strip() or "debugframes"
 SCENARIO_FRAMES_CONTAINER = os.getenv("SCENARIO_FRAMES_CONTAINER", "scenarioframes").strip() or "scenarioframes"
@@ -851,6 +900,145 @@ def run_yolo_detection(model, frame, class_ids=None):
     return model(frame, **kwargs)
 
 
+def get_candidate_observer():
+    """Build diagnostic-only candidate observation and optional best-effort delivery."""
+    global _candidate_observer, _diagnostic_event_sender, _diagnostic_outbox
+    if not DIAGNOSTIC_CANDIDATES_ENABLED:
+        return None
+    with _candidate_observer_lock:
+        if _candidate_observer is None:
+            from diagnostic_scenarios import CandidateObserver
+            callback = None
+            if DIAGNOSTIC_CANDIDATE_UPLOAD_ENABLED:
+                from diagnostic_event_client import DiagnosticEventSender
+                config = CloudUploadConfig.from_environment()
+                if config is None:
+                    logging.warning("Diagnostic event upload unavailable: missing device API configuration")
+                else:
+                    def report_delivery(result):
+                        logging.info("Diagnostic event delivery: id=%s delivered=%s attempts=%s status=%s error=%s",
+                                     result.event_id, result.delivered, result.attempts, result.status, result.error)
+                    try:
+                        if DIAGNOSTIC_CANDIDATE_DURABLE_OUTBOX:
+                            from durable_diagnostic_outbox import DurableDiagnosticOutbox
+                            from async_diagnostic_outbox_bridge import AsyncDiagnosticOutboxBridge
+                            DIAGNOSTIC_OUTBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
+                            _diagnostic_outbox = DurableDiagnosticOutbox(config, DIAGNOSTIC_OUTBOX_PATH, report_delivery)
+                            try:
+                                def report_persisted(result):
+                                    logging.info("Diagnostic event persistence: id=%s persisted=%s error=%s",
+                                                 result.event_id, result.persisted, result.error)
+                                _diagnostic_event_sender = AsyncDiagnosticOutboxBridge(
+                                    _diagnostic_outbox, config.device_id, report_persisted,
+                                )
+                            except Exception:
+                                _diagnostic_outbox.close(timeout=2)
+                                _diagnostic_outbox = None
+                                raise
+                            def callback(event):
+                                if _diagnostic_event_sender.submit(event):
+                                    logging.info("Diagnostic event accepted into volatile ingress: id=%s", event['event_id'])
+                                else:
+                                    logging.warning("Diagnostic event ingress rejected id=%s", event['event_id'])
+                        else:
+                            _diagnostic_event_sender = DiagnosticEventSender(config, report_delivery)
+                            def callback(event):
+                                if not _diagnostic_event_sender.submit({**event, 'device_id': config.device_id}):
+                                    logging.warning("Diagnostic event queue rejected id=%s", event['event_id'])
+                    except Exception:
+                        logging.exception("Diagnostic event sender unavailable; candidates will be logged only")
+            _candidate_observer = CandidateObserver(
+                callback,
+                confirmations=DIAGNOSTIC_CANDIDATE_CONFIRMATIONS,
+                max_gap_seconds=DIAGNOSTIC_CANDIDATE_MAX_GAP_SECONDS,
+                cooldown_seconds=DIAGNOSTIC_CANDIDATE_COOLDOWN_SECONDS,
+                max_age_seconds=DIAGNOSTIC_CANDIDATE_MAX_AGE_SECONDS,
+            )
+        return _candidate_observer
+
+
+def get_diagnostic_frame_sink():
+    global _diagnostic_frame_store, _rule_alert_dispatcher
+    if not DIAGNOSTIC_CANDIDATES_ENABLED or not DIAGNOSTIC_CANDIDATE_SAVE_FRAMES:
+        return None
+    with _diagnostic_frame_store_lock:
+        if _diagnostic_frame_store is None:
+            from diagnostic_frame_store import DiagnosticFrameStore
+            on_rule_saved = None
+            if RULE_WHATSAPP_ENABLED:
+                from rule_alert_dispatcher import RuleAlertDispatcher
+                from cloud_upload import CloudUploadConfig
+                config = CloudUploadConfig(RULE_ALERT_API_BASE_URL,
+                                           os.getenv('DEVICE_ID', '').strip(),
+                                           os.getenv('DEVICE_TOKEN', '').strip())
+                _rule_alert_dispatcher = RuleAlertDispatcher(config, disabled_rules=RULE_WHATSAPP_DISABLED_RULES)
+                on_rule_saved = _rule_alert_dispatcher.submit
+            _diagnostic_frame_store = DiagnosticFrameStore(DEBUG_FRAME_DIR, on_rule_saved=on_rule_saved)
+        return _diagnostic_frame_store.submit
+
+
+def get_diagnostic_rule_observer():
+    global _diagnostic_rule_observer
+    if not DIAGNOSTIC_RULES_ENABLED:
+        return None
+    with _diagnostic_rule_observer_lock:
+        if _diagnostic_rule_observer is None:
+            from diagnostic_rules import DiagnosticRuleObserver
+            sink = get_diagnostic_frame_sink()
+            if sink is None:
+                raise RuntimeError('Diagnostic rules require candidate frame storage')
+            entry_tracker = None
+            if VEHICLE_ENTRY_ENABLED:
+                from vehicle_arrival import VehicleArrivalTracker
+                entry_tracker = VehicleArrivalTracker()
+            _diagnostic_rule_observer = DiagnosticRuleObserver(
+                sink, timezone_name=DIAGNOSTIC_RULES_TIMEZONE,
+                confirmations=DIAGNOSTIC_CANDIDATE_CONFIRMATIONS,
+                max_gap_seconds=DIAGNOSTIC_CANDIDATE_MAX_GAP_SECONDS,
+                cooldown_seconds=DIAGNOSTIC_CANDIDATE_COOLDOWN_SECONDS,
+                max_age_seconds=DIAGNOSTIC_CANDIDATE_MAX_AGE_SECONDS,
+                vehicle_entry_tracker=entry_tracker,
+                vehicle_all_hours=DIAGNOSTIC_VEHICLE_ALL_HOURS)
+        return _diagnostic_rule_observer
+
+
+def get_shadow_monitor():
+    """Create the shared diagnostic detector only when explicitly enabled."""
+    global _shadow_monitor
+    if not SHADOW_DETECTION_ENABLED:
+        return None
+    with _shadow_monitor_lock:
+        if _shadow_monitor is None:
+            from shadow_monitor import ShadowMonitor
+            _shadow_monitor = ShadowMonitor(
+                lambda: load_yolo_model(SHADOW_DETECTION_MODEL_FILENAME), target_class_ids, SHADOW_DETECTION_CONFIDENCE,
+                SHADOW_DETECTION_IMAGE_SIZE, SHADOW_DETECTION_INTERVAL_SECONDS,
+                SHADOW_DETECTION_MAX_FRAME_AGE_SECONDS, SHADOW_DETECTION_MAX_CAMERAS,
+                candidate_observer=get_candidate_observer(),
+                candidate_frame_sink=get_diagnostic_frame_sink(),
+                rule_observer=get_diagnostic_rule_observer(),
+                vehicle_confidence=SHADOW_VEHICLE_CONFIDENCE,
+            )
+        return _shadow_monitor
+
+
+def get_mac_verifier_monitor():
+    """Create the optional shared diagnostic client on first use."""
+    global _mac_verifier_monitor
+    if not MAC_VERIFIER_ENABLED:
+        return None
+    with _mac_verifier_monitor_lock:
+        if _mac_verifier_monitor is None:
+            from mac_verifier_monitor import MacVerifierMonitor
+            _mac_verifier_monitor = MacVerifierMonitor(
+                MAC_VERIFIER_URL, MAC_VERIFIER_TOKEN, MAC_VERIFIER_TIMEOUT_SECONDS,
+                MAC_VERIFIER_MAX_FRAME_AGE_SECONDS, MAC_VERIFIER_MAX_CAMERAS,
+                candidate_observer=get_candidate_observer(),
+                candidate_frame_sink=get_diagnostic_frame_sink(),
+            )
+        return _mac_verifier_monitor
+
+
 def emit_preview_frame(frame, frame_callback):
     if frame_callback is None:
         return
@@ -1177,6 +1365,67 @@ def run_detection(
     last_overlay_matched_objects = set()
     frame_count = 0
     consecutive_read_failures = 0
+    shadow_monitor = None
+    shadow_camera_id = None
+    next_shadow_time = 0.0
+    mac_monitor = None
+    mac_camera_id = None
+    next_mac_time = 0.0
+    diagnostic_capture = None
+    if MAC_VERIFIER_ENABLED:
+        try:
+            mac_monitor = get_mac_verifier_monitor()
+            mac_camera_id = mac_monitor.register(window_title)
+        except Exception:
+            logging.exception("Mac verifier could not start for %s; continuing existing camera processing", window_title)
+    if SHADOW_DETECTION_ENABLED:
+        try:
+            shadow_monitor = get_shadow_monitor()
+            if MAC_VERIFIER_TWO_STAGE_ENABLED and mac_monitor is not None and mac_camera_id is not None:
+                from two_stage_verifier import TwoStageVerifier
+                gate = TwoStageVerifier(
+                    lambda frame, captured_at: mac_monitor.submit(mac_camera_id, frame, captured_at),
+                    MAC_VERIFIER_PERIODIC_ONE_PERSON_SECONDS,
+                )
+                shadow_camera_id = shadow_monitor.register(window_title, on_detection=gate.observe)
+            else:
+                shadow_camera_id = shadow_monitor.register(window_title)
+        except Exception:
+            logging.exception("Shadow detector could not start for %s; continuing existing camera processing", window_title)
+    if MAC_VERIFIER_TWO_STAGE_ENABLED and (shadow_camera_id is None or mac_camera_id is None):
+        logging.warning("Two-stage verifier unavailable for %s; both diagnostic detectors must be enabled and registered", window_title)
+
+    def submit_diagnostic_frame(frame, read_at):
+        nonlocal next_shadow_time, next_mac_time, shadow_camera_id
+        if shadow_monitor is not None and shadow_camera_id is not None and read_at >= next_shadow_time:
+            next_shadow_time = read_at + SHADOW_DETECTION_INTERVAL_SECONDS
+            try:
+                accepted = shadow_monitor.submit(shadow_camera_id, frame, captured_at=read_at)
+                if not accepted and shadow_monitor.failed():
+                    logging.error("Shadow detector unavailable for %s; restart required to retry", window_title)
+                    shadow_monitor.unregister(shadow_camera_id)
+                    shadow_camera_id = None
+            except Exception:
+                logging.exception("Shadow frame submission failed for %s", window_title)
+        if not MAC_VERIFIER_TWO_STAGE_ENABLED and mac_monitor is not None and mac_camera_id is not None and read_at >= next_mac_time:
+            next_mac_time = read_at + MAC_VERIFIER_INTERVAL_SECONDS
+            try:
+                mac_monitor.submit(mac_camera_id, frame, captured_at=read_at)
+            except Exception:
+                logging.exception("Mac verifier frame submission failed for %s", window_title)
+
+    if INDEPENDENT_DIAGNOSTIC_CAPTURE and (shadow_camera_id is not None or mac_camera_id is not None):
+        try:
+            from latest_frame_capture import LatestFrameCapture
+            diagnostic_capture = LatestFrameCapture(
+                lambda: open_rtsp_capture(rtsp_url),
+                on_frame=lambda sample: submit_diagnostic_frame(sample.frame, sample.read_at),
+                reconnect_delay=STREAM_RECONNECT_DELAY_SECONDS,
+                read_failure_limit=READ_FAILURES_BEFORE_RECONNECT,
+            )
+            logging.info("Independent diagnostic capture started for %s (additional RTSP stream)", window_title)
+        except Exception:
+            logging.exception("Independent diagnostic capture failed for %s; diagnostics will use the existing stream", window_title)
     logging.info(
         "Motion sensitivity for %s: level=%s min_motion_area=%s detect_during_recording=%s detection_interval_seconds=%s",
         window_title,
@@ -1318,6 +1567,8 @@ def run_detection(
             consecutive_read_failures = 0
 
             loop_now = time.monotonic()
+            if diagnostic_capture is None:
+                submit_diagnostic_frame(frame, loop_now)
             skip_detection_for_recording = writer is not None and (upload_on_motion or not DETECT_DURING_RECORDING)
             detection_due = DETECTION_INTERVAL_SECONDS <= 0 or loop_now >= next_detection_time
             motion_boxes = []
@@ -1398,7 +1649,7 @@ def run_detection(
                     last_overlay_matched_objects,
                 )
 
-            if writer is None and (matched_objects or (upload_on_motion and motion_detected)):
+            if writer is None and (matched_objects or (upload_on_motion and motion_detected and not DIAGNOSTIC_DISABLE_MOTION_RECORDING)):
                 if pending_trigger_id is None:
                     pending_trigger_id = new_trigger_id()
                 log_trigger_step(
@@ -1538,6 +1789,20 @@ def run_detection(
             if frame_count % PREVIEW_EVERY_N_FRAMES == 0:
                 emit_preview_frame(annotated_frame, frame_callback)
     finally:
+        if diagnostic_capture is not None:
+            stopped = diagnostic_capture.close(timeout=2.0)
+            logging.info("Independent diagnostic capture stopped for %s: closed=%s state=%s",
+                         window_title, stopped, diagnostic_capture.state())
+        if shadow_monitor is not None and shadow_camera_id is not None:
+            try:
+                shadow_monitor.unregister(shadow_camera_id)
+            except Exception:
+                logging.exception("Shadow detector cleanup failed for %s", window_title)
+        if mac_monitor is not None and mac_camera_id is not None:
+            try:
+                mac_monitor.unregister(mac_camera_id)
+            except Exception:
+                logging.exception("Mac verifier cleanup failed for %s", window_title)
         if writer is not None:
             writer.release()
             if active_clip_path is not None:
