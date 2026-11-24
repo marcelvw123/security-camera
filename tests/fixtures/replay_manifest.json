@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "channel-302-overnight-glare",
+      "camera_channel": "302",
+      "recorded_at": "2026-11-24T00:32:45+02:00",
+      "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
+      "alert_capture_time": "2026-11-24T00:32:47.024142+02:00",
+      "clip": {
+        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/object/b80bb1d4-0100-4099-913a-c928e42f1728/object_manual_302_20261124_003249_903618.mp4",
+        "etag": "\"0x8DF49B1C552A7D7\"",
+        "sha256": "f3ded7850bea990e9514399787faa9ff0e95667e026a9de08bc2bbfc15a22b05"
+      },
+      "evidence_frame": null,
+      "review": {
+        "label": "suspected_false_alarm",
+        "notes": "Strong glare and no clear person in reviewed frames. The exact detection frame was unavailable."
+      },
+      "observed_alert": "one_person_overnight",
+      "expected_alerts": []
+    },
+    {
+      "id": "channel-101-overnight-streetlight",
+      "camera_channel": "101",
+      "recorded_at": "2026-11-24T02:51:44+02:00",
+      "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
+      "alert_capture_time": "2026-11-24T02:51:46.635824+02:00",
+      "clip": {
+        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/object/ae6b5787-900a-4e85-9c1e-e878c60fda47/object_manual_101_20261124_025149_421177.mp4",
+        "etag": "\"0x8DF49C53D04A02E\"",
+        "sha256": "0e2486f2c33b389b8d3ad2863d80fefdb694928e5ddf5682091423c4b10805ce"
+      },
+      "evidence_frame": {
+        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/image/1ec1204b-a646-424e-b084-e253bccb1d17/detection_manual_101_20261124_025149_402999_58e894db.jpg",
+        "etag": "\"0x8DF49C52A96240F\"",
+        "sha256": "870c5731250f123cd363ff839957d719d8200f6d22dd95abb3dc62e06a437d9e"
+      },
+      "review": {
+        "label": "confirmed_false_alarm",
+        "notes": "The annotated evidence shows a person box around a distant streetlight."
+      },
+      "observed_alert": "one_person_overnight",
+      "expected_alerts": []
+    },
+    {
+      "id": "channel-302-daytime-two-people-missed",
+      "camera_channel": "302",
+      "recorded_at": "2026-11-24T16:44:23+02:00",
+      "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
+      "clip": {
+        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/motion/a6c63ae0-aef3-4f9f-a374-ad21b1f2dad2/motion_Manual_Channel_302_20261124_164428_202791.mp4",
+        "etag": "\"0x8DF4A39819703DC\"",
+        "sha256": "3fc376211826fe694166645f0b5bc820dc1a64d119c501c3d7f9e502c4d599c9"
+      },
+      "clean_frame": {
+        "container": "camera-replay-fixtures",
+        "frame_offset_seconds": 9.4,
+        "blob": "channel-302-daytime-two-people/569ea220912be8c02d378ff56d78063a63c167d03771b3f8811ffbbdca91d976.png",
+        "etag": "\"0x8DF4A5CE6CC108C\"",
+        "sha256": "569ea220912be8c02d378ff56d78063a63c167d03771b3f8811ffbbdca91d976"
+      },
+      "evidence_frame": {
+        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/image/3ba08fba-61a6-40f3-aad4-278b158d2f99/detection_manual_302_20261124_164437_093110_79c83df3.jpg",
+        "etag": "\"0x8DF4A39821442B3\"",
+        "sha256": "a45e92e0acff7d4cebe87fbedced4c28cc624c54f2b1fce9206df25feba232c3"
+      },
+      "review": {
+        "label": "confirmed_missed_alert",
+        "notes": "Two people were visible together in the reviewed frame. The full-frame pass produced overlapping boxes on one person and the second person was detected in the crop only."
+      },
+      "observed_alert": null,
+      "expected_alerts": ["two_or_more_people"]
+    }
+  ]
+}

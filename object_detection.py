@@ -222,22 +222,34 @@ def predict_full_frame(model, frame):
             for box, conf, cls in zip(scene.boxes.xyxy, scene.boxes.conf, scene.boxes.cls)]
 
 
-def verify_full_people(person_verifier, frame, full, comparison):
-    from notification_scenarios import count_people
+def verify_full_people(person_verifier, frame, candidates, comparison):
+    from notification_scenarios import count_people, crop_person_supported
     comparison['verified_full_people'] = []
-    if count_people(full) >= 2:
-        if person_verifier is None:
+    candidate_count = count_people(candidates)
+    if not candidate_count:
+        return
+    if person_verifier is None:
+        if candidate_count >= 2:
             comparison['person_verification_error'] = 'person verifier unavailable'
-        else:
-            try:
-                from person_verifier import verify_scene_people
-                checked = verify_scene_people(person_verifier, frame, full)
-                comparison['person_verification'] = checked
-                comparison['verified_full_people'] = [
-                    {**item, 'box': item['verification_box']} for item in checked if item['verified']]
-            except Exception:
-                logging.exception('Person verification failed')
-                comparison['person_verification_error'] = 'person verification failed'
+        return
+    try:
+        if candidate_count >= 2:
+            from person_verifier import verify_scene_people
+            checked = verify_scene_people(person_verifier, frame, candidates)
+            comparison['person_verification'] = checked
+            comparison['verified_full_people'] = [
+                {**item, 'box': item['verification_box']} for item in checked if item['verified']]
+        if count_people(comparison['verified_full_people']) < 2:
+            scene_people = [item for item in predict_full_frame(person_verifier, frame) if item['label'] == 'person']
+            if count_people(scene_people) >= 2 and any(
+                item['label'] == 'person' and crop_person_supported(item, scene_people, frame.shape[0], float('inf'))
+                for item in candidates
+            ):
+                comparison['verified_full_people'] = scene_people
+                comparison['person_verification_source'] = 'full_scene'
+    except Exception:
+        logging.exception('Person verification failed')
+        comparison['person_verification_error'] = 'person verification failed'
 
 
 def process_scene_frame(model, frame, captured_at, person_verifier=None):
@@ -284,7 +296,7 @@ def process_motion_frame(model, frame, crop, regions, motion_pair, gate, timesta
     comparison['full_frame_ran'] = True
     if not any(item['qualified'] for item in gated):
         return [], comparison
-    verify_full_people(person_verifier, frame, full, comparison)
+    verify_full_people(person_verifier, frame, comparison['combined'], comparison)
     return [(item['label'], item['box'], item['confidence']) for item in comparison['combined']], comparison
 
 class RemoteVehicleShadow:
@@ -500,7 +512,6 @@ class ObjectClipRecorder:
             crop_result = result[4] if len(result) > 4 else None
             labels = [d[0] for d in detections]
             boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
-            evidence = self.save_evidence(captured, boxes) if labels and (motion_active or self.writer) else None
             height, width = (captured if captured is not None else frame).shape[:2]
             associations = self.motion_association.check(boxes, timestamp, width, height)
             decisions, events = [], []
@@ -519,11 +530,10 @@ class ObjectClipRecorder:
             # Scene rules are evaluated independently of the recording cooldown.
             # A moving vehicle may reveal two people in the same full frame.
             if qualified and (crop_result or {}).get('full_frame_ran'):
-                from notification_scenarios import evaluate_person_scenario, scenario_people
+                from notification_scenarios import evaluate_person_scenario, motion_scenario_people
                 if crop_result.get('person_verification_error'):
                     decisions.append('person verification unavailable; group alert suppressed')
-                people = scenario_people(crop_result.get('full_frame_detections', []), boxes,
-                                         crop_result.get('verified_full_people', []))
+                people = motion_scenario_people(qualified, crop_result.get('verified_full_people', []))
                 event = evaluate_person_scenario(people, crop_result.get('captured_at'))
                 if event:
                     previous = self.last_scenario_alert.get(event['scenario'])
@@ -536,6 +546,7 @@ class ObjectClipRecorder:
                     decisions.append('no person notification scenario matched')
             if crop_result and not qualified:
                 decisions.append('motion crop did not confirm a moving object')
+            evidence = self.save_evidence(captured, boxes) if events or (labels and (motion_active or self.writer)) else None
             for event in events:
                 logging.info('Alert event camera=%s source=motion_crop object=%s reason=%s',
                              self.camera, event['label'], event['reason'])

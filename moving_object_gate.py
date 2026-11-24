@@ -82,6 +82,7 @@ class MovingObjectGate:
             if overlap >= self.min_overlap:
                 track['overlap_samples'] += 1
             travel = math.hypot((center[0]-track['origin'][0])/width, (center[1]-track['origin'][1])/height)
+            travel_pixels = math.dist(center, track['origin'])
             flow = (flow_evidence[detection_index] if flow_evidence is not None and detection_index < len(flow_evidence) else None)
             flow_confirmed = flow is not None and math.isfinite(flow) and flow >= 1.0
             if overlap < self.min_overlap:
@@ -97,5 +98,7 @@ class MovingObjectGate:
             output.append({'label': label, 'box': list(box), 'qualified': reason.startswith('moving object confirmed'),
                            'reason': reason, 'motion_overlap': round(overlap, 3),
                            'motion_samples': track['overlap_samples'], 'displacement': round(travel, 4),
+                           'person_track_moved': category == 'person' and track['overlap_samples'] >= 2
+                           and travel_pixels >= max(3, .15 * (y2-y1)),
                            'flow_pixels_per_half_second': flow})
         return output

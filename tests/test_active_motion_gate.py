@@ -44,7 +44,7 @@ class ActiveMotionGateTests(unittest.TestCase):
     def test_moving_person_triggers_but_stationary_bus_is_only_context(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         detector.take.return_value=(1,100,[('person',[10,10,30,70],.9),('bus',[50,10,90,80],.8)],frame,
-            {'moving_gate':[{'label':'person','qualified':True},{'label':'bus','qualified':False}],
+            {'moving_gate':[{'label':'person','box':[10,10,30,70],'qualified':True,'person_track_moved':True},{'label':'bus','qualified':False}],
              'full_frame_ran':True, 'captured_at':'2026-11-20T22:00:00+02:00'})
         with tempfile.TemporaryDirectory() as directory, patch('shutil.disk_usage',return_value=SimpleNamespace(free=1000)), patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path=Path(directory)/'object.mp4';factory=MagicMock()

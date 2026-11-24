@@ -87,6 +87,30 @@ class ObjectClipTests(unittest.TestCase):
             self.assertEqual(saved.shape, frame.shape)
             self.assertGreater(int(saved[25, 20, 1]), 100)
 
+    def test_overnight_alert_saves_evidence_after_motion_ends(self):
+        from datetime import datetime, timezone
+        from motion_clip_metadata import load_metadata
+
+        detector = MagicMock()
+        captured = np.zeros((100, 100, 3), np.uint8)
+        current = np.full_like(captured, 255)
+        detector.take.return_value = (
+            1, 100, [detection('person', 10, w=20, h=40)], captured,
+            {
+                'moving_gate': [{'label': 'person', 'box': [10, 10, 30, 50], 'qualified': True, 'person_track_moved': True}],
+                'full_frame_ran': True,
+                'captured_at': datetime(2026, 11, 23, 22, 33, tzinfo=timezone.utc),
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(), MagicMock(), MagicMock(), min_free_bytes=0)
+            with patch('motion_preroll.AsyncPreRollWriter') as writer:
+                writer.return_value.path = Path(directory) / 'clip.mp4'
+                recorder.observe(current, 2, False)
+            metadata = load_metadata(recorder.writer.path)
+            self.assertEqual(metadata['alert_events'][0]['scenario'], 'one_person_overnight')
+            self.assertTrue((Path(directory) / 'detection_frames' / metadata['evidence'][0]).is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

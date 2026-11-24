@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import numpy as np
-from notification_scenarios import count_people, crop_person_supported, evaluate_person_scenario
+from moving_object_gate import MovingObjectGate
+from notification_scenarios import count_people, crop_person_supported, evaluate_person_scenario, motion_scenario_people
 from object_detection import ObjectClipRecorder
 
 
@@ -31,6 +32,26 @@ class NotificationScenarioTests(unittest.TestCase):
         for time in ('2026-11-20T12:00:00+02:00','2026-11-20T22:00:00+02:00'):
             self.assertEqual(evaluate_person_scenario(two,time)['scenario'],'two_or_more_people')
             self.assertIsNone(evaluate_person_scenario([{'label':'car','box':[0,0,5,5]}],time))
+
+    def test_overnight_single_requires_displacement_on_the_person_track(self):
+        gate = MovingObjectGate()
+        stationary = person([50, 40, 70, 80])
+        regions = [(30, 20, 90, 80)]
+        overnight = '2026-11-24T02:52:00+02:00'
+        for timestamp in (1, 2):
+            qualified = [item for item in gate.observe([stationary], regions, timestamp, 200, 150, [2.0])
+                         if item['qualified']]
+            self.assertTrue(qualified)
+            self.assertIsNone(evaluate_person_scenario(motion_scenario_people(qualified, []), overnight))
+        moving = person([60, 40, 80, 80])
+        qualified = [item for item in gate.observe([moving], regions, 3, 200, 150) if item['qualified']]
+        self.assertEqual(evaluate_person_scenario(motion_scenario_people(qualified, []), overnight)['scenario'],
+                         'one_person_overnight')
+
+    def test_moving_vehicle_does_not_trigger_an_overnight_single_person_alert(self):
+        vehicle = {'label': 'car', 'box': [5, 5, 30, 30], 'qualified': True}
+        stationary_person = person([50, 40, 70, 80])
+        self.assertEqual(motion_scenario_people([vehicle], [stationary_person]), [])
 
     def test_duplicate_crop_does_not_count_as_second_person(self):
         detections=[person([0,0,20,40]),person([1,2,18,38])]
@@ -101,7 +122,7 @@ class NotificationScenarioTests(unittest.TestCase):
 
     def test_scenario_changes_are_not_blocked_by_recording_cooldown(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
-        crop={'moving_gate':[{'label':'person','qualified':True}], 'full_frame_ran':True,
+        crop={'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}], 'full_frame_ran':True,
               'captured_at':'2026-11-20T22:00:00+02:00'}
         second_crop={**crop,'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])],
                      'verified_full_people':[person([5,5,20,50]),person([25,5,40,50])]}
@@ -131,7 +152,7 @@ class NotificationScenarioTests(unittest.TestCase):
                 detections=[('person',[5,5,20,50],.9)]
                 if count==2:detections.append(('person',[25,5,40,50],.8))
                 detector=MagicMock()
-                detector.take.return_value=(1,100,detections,frame,{'moving_gate':[{'label':'person','qualified':True}],
+                detector.take.return_value=(1,100,detections,frame,{'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}],
                                               'full_frame_ran':True,'captured_at':time,
                                               'full_frame_detections':[person(d[1]) for d in detections],
                                               'verified_full_people':[person(d[1]) for d in detections]})
