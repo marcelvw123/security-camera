@@ -13,6 +13,7 @@ import logging
 import mimetypes
 import os
 import signal
+import shutil
 import sys
 import threading
 import tempfile
@@ -386,7 +387,7 @@ def preview_frame_callback(worker):
     return callback
 
 
-def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None, motion_algorithm="difference"):
+def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None, motion_algorithm="difference", verification_code=None):
     try:
         if stream.rtsp_url:
             stream_url = stream.rtsp_url
@@ -422,6 +423,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_result_callback=worker.record_objects,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
+            capture_factory=(lambda url: __import__("hikvision_capture").HikvisionCapture(url, verification_code)) if verification_code else None,
         )
     except Exception as exc:
         logging.exception("Browser stream failed: %s", worker.label)
@@ -440,6 +442,16 @@ def start_camera(payload, restore=False):
     stream = stream_from_payload(payload.get("stream", {}))
     if not stream.stream_id:
         raise ValueError("stream_id is required")
+    encrypted = payload.get("hikvision_encrypted", False)
+    if not isinstance(encrypted, bool):
+        raise ValueError("Invalid encryption option")
+    verification_code = payload.get("hikvision_verification_code") if encrypted else None
+    if encrypted:
+        if not isinstance(verification_code, str) or not verification_code or len(verification_code.encode('utf8')) > 16 or any(ord(c) < 32 for c in verification_code):
+            raise ValueError("Enter the Hikvision verification code (up to 16 bytes).")
+        node = os.environ.get('HIKVISION_NODE_BINARY') or shutil.which('node') or shutil.which('nodejs') or str(Path.home() / '.local/share/securitycamera/node/bin/node')
+        if not Path(node).is_file():
+            raise ValueError("Encrypted Hikvision cameras require Node.js on the Pi.")
     sensitivity = parse_sensitivity(payload.get("sensitivity"))
     saved_interval = load_motion_record_intervals().get(stream.stream_id)
     record_interval = parse_motion_record_interval(saved_interval if saved_interval is not None else payload.get("motion_record_interval_seconds"))
@@ -455,7 +467,8 @@ def start_camera(payload, restore=False):
                          thread=None, kind="camera", sensitivity=sensitivity, motion_algorithm=algorithm,
                          motion_record_interval_seconds=record_interval, excluded_areas=exclusions, vehicle_area=vehicle_area)
     worker.thread = threading.Thread(target=run_camera_worker,
-        args=(worker, stream, settings, sensitivity, exclusions, algorithm), daemon=True)
+        args=(worker, stream, settings, sensitivity, exclusions, algorithm),
+        kwargs={"verification_code": verification_code}, daemon=True)
     # Hold the state lock while checking intent, so a stop cannot race a restore.
     with APP_STATE.lock:
         if restore and stream.stream_id not in CAMERA_REGISTRY.read():
@@ -465,7 +478,8 @@ def start_camera(payload, restore=False):
         if not restore:
             CAMERA_REGISTRY.put(stream.stream_id, {"stream": stream_to_json(stream), "settings": settings,
                 "sensitivity": sensitivity, "motion_algorithm": algorithm,
-                "motion_record_interval_seconds": record_interval})
+                "motion_record_interval_seconds": record_interval, "hikvision_encrypted": encrypted,
+                "hikvision_verification_code": verification_code})
         APP_STATE.add_worker(worker)
         try:
             if OBJECT_DETECTOR and isinstance(OBJECT_DETECTOR.remote_shadow, LocalVehicleVerifier):
@@ -601,7 +615,7 @@ def list_archived_media(folder_key, offset=0):
 def sanitize_diagnostic(value):
     if isinstance(value, dict):
         return {key: sanitize_diagnostic(item) for key, item in value.items()
-                if not any(word in str(key).lower() for word in ('password', 'token', 'secret', 'url', 'credential', 'settings'))}
+                if not any(word in str(key).lower() for word in ('password', 'token', 'secret', 'url', 'credential', 'settings', 'verification'))}
     if isinstance(value, list):
         return [sanitize_diagnostic(item) for item in value]
     if isinstance(value, str):
@@ -1271,6 +1285,10 @@ INDEX_HTML = r"""<!doctype html>
       padding-top: 5px;
       padding-bottom: 5px;
     }
+    .stream-controls .encryption-option { grid-column: 1 / -1; display:flex; align-items:center; gap:6px; margin:0; font-size:12px; }
+    .stream-controls .encryption-option input { min-height:0; width:auto; }
+    .stream-controls input[type="password"] { grid-column:1 / -1; min-width:0; }
+    .stream-controls input[hidden] { display:none; }
     .stream-title {
       font-weight: 650;
       font-size: 13px;
@@ -1603,6 +1621,7 @@ INDEX_HTML = r"""<!doctype html>
       streams: [],
       sensitivities: {},
       algorithms: {},
+      encryption: {},
       previews: new Map(),
       mediaItems: [],
       mediaPage: 0,
@@ -1633,7 +1652,8 @@ INDEX_HTML = r"""<!doctype html>
         settings: settings(),
         streams: state.streams,
         sensitivities: state.sensitivities,
-        algorithms: state.algorithms
+        algorithms: state.algorithms,
+        encryption: state.encryption
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     }
@@ -1677,6 +1697,8 @@ INDEX_HTML = r"""<!doctype html>
                 <option value="difference" ${(state.algorithms[stream.stream_id] || "difference") === "difference" ? "selected" : ""}>Frame difference (test)</option>
                 <option value="background" ${state.algorithms[stream.stream_id] === "background" ? "selected" : ""}>Original background</option>
               </select>
+              <label class="encryption-option"><input id="encrypted-${index}" type="checkbox" data-encryption-id="${escapeAttribute(stream.stream_id)}" ${state.encryption[stream.stream_id] ? 'checked' : ''}> Hikvision encrypted (H.264)</label>
+              <input id="verification-${index}" type="password" autocomplete="off" placeholder="Verification code" aria-label="Hikvision verification code" ${state.encryption[stream.stream_id] ? '' : 'hidden'}>
               <button data-start-index="${index}">Start</button>
             </div>
           </div>
@@ -1854,6 +1876,7 @@ INDEX_HTML = r"""<!doctype html>
       if (Array.isArray(saved.streams)) state.streams = saved.streams;
       state.sensitivities = saved.sensitivities || {};
       state.algorithms = saved.algorithms || {};
+      state.encryption = saved.encryption || {};
       renderStreams();
       renderPreviews();
       await pollWorkers();
@@ -1912,6 +1935,10 @@ INDEX_HTML = r"""<!doctype html>
     async function startStream(index) {
       const stream = state.streams[index];
       const sensitivity = Number($(`sensitivity-${index}`).value || 5);
+      const encrypted = $(`encrypted-${index}`).checked;
+      const verificationCode = $(`verification-${index}`).value;
+      if (encrypted && !verificationCode) { $("scanStatus").textContent = "Enter the Hikvision verification code for this camera."; setStatus("Error"); return; }
+      state.encryption[stream.stream_id] = encrypted;
       state.sensitivities[stream.stream_id] = sensitivity;
       saveState();
       try {
@@ -1921,8 +1948,11 @@ INDEX_HTML = r"""<!doctype html>
           settings: settings(),
           stream,
           sensitivity,
-          motion_algorithm: state.algorithms[stream.stream_id]
+          motion_algorithm: state.algorithms[stream.stream_id],
+          hikvision_encrypted: encrypted,
+          hikvision_verification_code: encrypted ? verificationCode : null
         });
+        $(`verification-${index}`).value = "";
         addPreview(data.worker.source_id, data.worker.label);
         setStatus("Running");
       } catch (error) {
@@ -2299,6 +2329,13 @@ INDEX_HTML = r"""<!doctype html>
     });
     document.addEventListener("change", (event) => {
       if (event.target.dataset.algorithmId) state.algorithms[event.target.dataset.algorithmId] = event.target.value;
+      if (event.target.dataset.encryptionId) {
+        state.encryption[event.target.dataset.encryptionId] = event.target.checked;
+        const row = event.target.closest('.stream-item');
+        const code = row.querySelector('input[type=password]');
+        code.hidden = !event.target.checked;
+        if (!event.target.checked) code.value = '';
+      }
       if (event.target.matches("input, select")) saveState();
     });
     document.addEventListener("click", (event) => {

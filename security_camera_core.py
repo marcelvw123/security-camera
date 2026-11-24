@@ -1072,6 +1072,7 @@ def run_detection(
     replay_check_callback=None,
     motion_record_interval_seconds=DEFAULT_MOTION_RECORD_INTERVAL_SECONDS,
     motion_record_interval_provider=None,
+    capture_factory=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1156,7 +1157,7 @@ def run_detection(
                     replay_duration = count / replay_fps if count > 0 else None
                     replay_started = time.monotonic()
                 else:
-                    cap = open_rtsp_capture(rtsp_url)
+                    cap = (capture_factory or open_rtsp_capture)(rtsp_url)
                 if cap is None:
                     logging.warning("Could not open RTSP stream %s. Retrying...", window_title)
                     wait_before_reconnect(stop_requested)
