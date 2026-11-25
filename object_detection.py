@@ -98,27 +98,27 @@ class SharedObjectDetector:
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
-    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None):
+    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None):
         from motion_crop import select_motion_crop
         crop = select_motion_crop(motion_boxes, frame.shape[1], frame.shape[0])
-        if crop is None:
+        if crop is None and not instant_areas:
             return
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
-                                    list(motion_boxes), motion_pair, captured_at or datetime.now(timezone.utc).isoformat(), 'motion')
+                                    list(motion_boxes or []), motion_pair, captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
             self.condition.notify()
 
-    def submit_scene(self, camera, frame, timestamp, captured_at):
+    def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
-                                    None, [], None, captured_at, 'scene')
+                                    None, [], None, captured_at, 'scene', instant_areas)
             self.condition.notify()
             return True
 
@@ -180,7 +180,7 @@ class SharedObjectDetector:
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
-                    camera, (frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode) = self.pending.popitem(last=False)
+                    camera, (frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas) = self.pending.popitem(last=False)
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
                 if camera not in gates or gates[camera][0] != generation:
@@ -188,9 +188,27 @@ class SharedObjectDetector:
                 try:
                     if mode == 'scene':
                         detections, crop_result = process_scene_frame(model, frame, captured_at, person_verifier)
-                    else:
+                    elif crop is not None:
                         detections, crop_result = process_motion_frame(
                             model, frame, crop, regions, motion_pair, gates[camera][1], timestamp, person_verifier)
+                    else:
+                        detections, crop_result = [], {}
+                    if instant_areas:
+                        from motion_crop import detect_instant_people
+                        people_by_area = [detect_instant_people(model, frame, area) for area in instant_areas]
+                        crop_result.update(instant_areas=instant_areas, instant_people_by_area=people_by_area)
+                        if mode == 'scene':
+                            occupied = [area for area, people in zip(instant_areas, people_by_area) if people]
+                            if occupied:
+                                crop_result['scenarios'] = [instant_human_event(
+                                    instant_areas, occupied, [p for group in people_by_area for p in group], captured_at)]
+                        existing = {tuple(box) for label, box, _ in detections if label == 'person'}
+                        for people in people_by_area:
+                            for person in people:
+                                box = tuple(person['box'])
+                                if box not in existing:
+                                    detections.append(('person', person['box'], person['confidence']))
+                                    existing.add(box)
                     crop_result['captured_at'] = captured_at
                     if crop_result.get('person_verification_error'):
                         self.status = 'degraded'
@@ -464,6 +482,13 @@ class LocalVehicleVerifier(RemoteVehicleShadow):
             logging.exception('Local vehicle verifier stopped')
 
 
+def instant_human_event(areas, occupied, people, captured_at):
+    from notification_scenarios import count_people
+    return {'scenario':'instant_human', 'label':'person', 'person_count':count_people(people),
+            'reason':'Person in priority area', 'captured_at':captured_at,
+            'instant_human_areas':areas, 'triggered_priority_areas':occupied}
+
+
 class ObjectClipRecorder:
     """Create one separate short clip for a confirmed event using capture frames."""
     def __init__(self, detector, camera, output_dir, writer_factory, status_callback, preroll,
@@ -487,18 +512,24 @@ class ObjectClipRecorder:
         self.last_idle_submit = None
         self.last_motion_event = {}
         self.last_scenario_alert = {}
+        self.last_instant_person = {}
         self.vehicle_gate = VehicleDetectionGate()
         self.road_crop_revision = detector.vehicle_crop_revision(camera)
         self.writer = None
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None):
+    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True):
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
         # No object inference or baseline scan runs without a fresh motion crop.
-        if motion_boxes:
+        configured = {tuple(area) for area in instant_areas or []}
+        self.last_instant_person = {area: last for area, last in self.last_instant_person.items() if area in configured}
+        if instant_areas and submit_instant:
+            self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
+                                 captured_at=captured_at, instant_areas=instant_areas)
+        elif motion_boxes:
             if captured_at is None:
                 self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair)
             else:
@@ -515,6 +546,20 @@ class ObjectClipRecorder:
             height, width = (captured if captured is not None else frame).shape[:2]
             associations = self.motion_association.check(boxes, timestamp, width, height)
             decisions, events = [], []
+            if instant_areas and (crop_result or {}).get('instant_areas') == instant_areas:
+                new_areas, new_people = [], []
+                for area, people in zip(instant_areas, crop_result['instant_people_by_area']):
+                    key = tuple(area)
+                    last = self.last_instant_person.get(key)
+                    if people:
+                        if last is None:
+                            new_areas.append(area)
+                            new_people.extend(people)
+                        self.last_instant_person[key] = timestamp
+                    elif last is not None and timestamp - last >= 2:
+                        del self.last_instant_person[key]
+                if new_areas:
+                    events.append(instant_human_event(instant_areas, new_areas, new_people, crop_result['captured_at']))
             qualified = [item for item in (crop_result or {}).get('moving_gate', []) if item.get('qualified')]
             for item in qualified:
                 label = item.get('label')
@@ -535,14 +580,14 @@ class ObjectClipRecorder:
                     decisions.append('person verification unavailable; group alert suppressed')
                 people = motion_scenario_people(qualified, crop_result.get('verified_full_people', []))
                 event = evaluate_person_scenario(people, crop_result.get('captured_at'))
-                if event:
+                if event and not events:
                     previous = self.last_scenario_alert.get(event['scenario'])
                     if previous is None or timestamp - previous >= 20:
                         self.last_scenario_alert[event['scenario']] = timestamp
                         events.append(event)
                     else:
                         decisions.append('person scenario in cooldown')
-                else:
+                elif not event:
                     decisions.append('no person notification scenario matched')
             if crop_result and not qualified:
                 decisions.append('motion crop did not confirm a moving object')
@@ -551,8 +596,12 @@ class ObjectClipRecorder:
                 logging.info('Alert event camera=%s source=motion_crop object=%s reason=%s',
                              self.camera, event['label'], event['reason'])
             checked.append((timestamp, labels, evidence, events, decisions, 'full', associations, crop_result))
-        if any(check[3] for check in checked) and not found:
+        has_alert = any(check[3] for check in checked)
+        exact_trigger = (timestamp, captured) if has_alert and captured is not None and self.send_alerts else None
+        if has_alert and not found:
             found.append('person')
+        if exact_trigger is not None and self.writer is not None:
+            self.close()
         if found and self.writer is None and (motion_active or any(check[3] for check in checked)):
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 if shutil.disk_usage(self.output_dir).free >= self.min_free_bytes:
@@ -560,7 +609,7 @@ class ObjectClipRecorder:
                     path = self.output_dir / f"object_{name}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
                     height, width = frame.shape[:2]
                     raw = self.writer_factory(path, self.fps, (width, height))
-                    self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps)
+                    self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
                     start_metadata(self.writer.path)
                     self.end_time, self.next_frame = now + self.seconds, now
@@ -645,7 +694,7 @@ class ObjectClipRecorder:
                 logging.info('Object clip saved: %s', writer.path)
             finally:
                 from motion_clip_metadata import finish_metadata, load_metadata
-                finish_metadata(writer.path)
+                finish_metadata(writer.path, trigger_offset_seconds=getattr(writer, 'trigger_offset_seconds', None))
                 self.status_callback(False)
             if saved and self.send_alerts and os.getenv('WHATSAPP_OBJECT_ALERTS_ENABLED', '').lower() in ('1', 'true', 'yes', 'on'):
                 metadata = load_metadata(writer.path)

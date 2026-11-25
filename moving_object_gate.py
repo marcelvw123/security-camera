@@ -79,13 +79,24 @@ class MovingObjectGate:
                 self.tracks.append(track)
                 index = len(self.tracks)-1
             used.add(index)
+            minimum_person_travel = max(3, .15 * (y2-y1))
             if overlap >= self.min_overlap:
                 track['overlap_samples'] += 1
+                track['last_overlap'] = (timestamp, center)
             travel = math.hypot((center[0]-track['origin'][0])/width, (center[1]-track['origin'][1])/height)
             travel_pixels = math.dist(center, track['origin'])
             flow = (flow_evidence[detection_index] if flow_evidence is not None and detection_index < len(flow_evidence) else None)
             flow_confirmed = flow is not None and math.isfinite(flow) and flow >= 1.0
-            if overlap < self.min_overlap:
+            last_overlap = track.get('last_overlap')
+            person_flow_followup = (
+                category == 'person' and overlap < self.min_overlap and flow_confirmed
+                and last_overlap is not None and 0 < timestamp - last_overlap[0] <= self.max_gap
+                and math.dist(center, last_overlap[1]) >= minimum_person_travel
+            )
+            motion_samples = track['overlap_samples'] + int(person_flow_followup)
+            if person_flow_followup:
+                reason = 'moving object confirmed by tracked image motion'
+            elif overlap < self.min_overlap:
                 reason = 'insufficient motion overlap'
             elif flow_confirmed:
                 reason = 'moving object confirmed by image motion'
@@ -97,8 +108,8 @@ class MovingObjectGate:
                 reason = 'moving object confirmed'
             output.append({'label': label, 'box': list(box), 'qualified': reason.startswith('moving object confirmed'),
                            'reason': reason, 'motion_overlap': round(overlap, 3),
-                           'motion_samples': track['overlap_samples'], 'displacement': round(travel, 4),
-                           'person_track_moved': category == 'person' and track['overlap_samples'] >= 2
-                           and travel_pixels >= max(3, .15 * (y2-y1)),
+                           'motion_samples': motion_samples, 'displacement': round(travel, 4),
+                           'person_track_moved': category == 'person' and motion_samples >= 2
+                           and (person_flow_followup or travel_pixels >= minimum_person_travel),
                            'flow_pixels_per_half_second': flow})
         return output

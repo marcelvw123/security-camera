@@ -55,6 +55,28 @@ class MovingObjectGateTests(unittest.TestCase):
         result = gate.observe([vehicle()], [(300, 100, 100, 100)], 1, 1000, 600, [2.0])
         self.assertFalse(result[0]['qualified'])
 
+    def test_moving_person_can_follow_an_overlapping_sample_with_local_flow(self):
+        gate = MovingObjectGate()
+        person = {'label': 'person', 'box': [315, 88, 330, 126]}
+        first = gate.observe([person], [(310, 80, 30, 50)], 1, 512, 288, [1.8])[0]
+        self.assertFalse(first['person_track_moved'])
+        next_person = {**person, 'box': [331, 86, 344, 123]}
+        second = gate.observe([next_person], [(250, 75, 45, 60)], 3, 512, 288, [1.75])[0]
+        self.assertEqual(second['motion_overlap'], 0)
+        self.assertEqual(second['motion_samples'], 2)
+        self.assertTrue(second['qualified'])
+        self.assertTrue(second['person_track_moved'])
+
+    def test_local_flow_without_recent_overlap_or_displacement_does_not_qualify(self):
+        person = {'label': 'person', 'box': [315, 88, 330, 126]}
+        overlap, outside = [(310, 80, 30, 50)], [(250, 75, 45, 60)]
+        gate = MovingObjectGate()
+        self.assertFalse(gate.observe([person], outside, 1, 512, 288, [2])[0]['qualified'])
+        gate.observe([person], overlap, 2, 512, 288, [2])
+        self.assertFalse(gate.observe([person], outside, 3, 512, 288, [2])[0]['qualified'])
+        moved = {**person, 'box': [331, 86, 344, 123]}
+        self.assertFalse(gate.observe([moved], outside, 6.1, 512, 288, [2])[0]['qualified'])
+
 
 if __name__ == '__main__':
     unittest.main()

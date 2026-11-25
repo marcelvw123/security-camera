@@ -22,10 +22,10 @@ def select_motion_crop(regions, width, height, padding=.5, min_side=160, max_are
     return max(candidates,key=lambda candidate:candidate[0])[1] if candidates else None
 
 
-def detect_motion_crop(model, frame, crop):
+def detect_motion_crop(model, frame, crop, classes=(0, 2, 3, 5, 7)):
     """Run the same detector on the crop and map its boxes back to source pixels."""
     x1,y1,x2,y2=crop
-    result=model.predict(frame[y1:y2,x1:x2],classes=[0,2,3,5,7],conf=.35,
+    result=model.predict(frame[y1:y2,x1:x2],classes=list(classes),conf=.35,
                          imgsz=640,device='cpu',verbose=False)[0]
     detections=[]
     for box,confidence,cls in zip(result.boxes.xyxy,result.boxes.conf,result.boxes.cls):
@@ -34,6 +34,23 @@ def detect_motion_crop(model, frame, crop):
                            'box':[max(x1,min(x2,b[0]+x1)),max(y1,min(y2,b[1]+y1)),
                                   max(x1,min(x2,b[2]+x1)),max(y1,min(y2,b[3]+y1))]})
     return detections
+
+
+def detect_instant_people(model, frame, area):
+    """Look for people whose boxes substantially intersect the configured zone."""
+    height, width = frame.shape[:2]
+    x, y, w, h = (area[0]*width, area[1]*height, area[2]*width, area[3]*height)
+    crop = select_motion_crop([(x, y, w, h)], width, height, max_area=1)
+    if not crop:
+        return []
+    people = []
+    for person in detect_motion_crop(model, frame, crop, classes=(0,)):
+        x1, y1, x2, y2 = person['box']
+        overlap = max(0, min(x+w, x2)-max(x, x1)) * max(0, min(y+h, y2)-max(y, y1))
+        area_limit = min(w*h, (x2-x1)*(y2-y1))
+        if person['label'] == 'person' and area_limit > 0 and overlap >= .2 * area_limit:
+            people.append(person)
+    return people
 
 
 def merge_scene_detections(full_detections, crop_detections, overlap_threshold=.5):

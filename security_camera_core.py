@@ -1073,6 +1073,7 @@ def run_detection(
     motion_record_interval_seconds=DEFAULT_MOTION_RECORD_INTERVAL_SECONDS,
     motion_record_interval_provider=None,
     capture_factory=None,
+    instant_human_areas_provider=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1125,7 +1126,9 @@ def run_detection(
     frame_count = 0
     consecutive_read_failures = 0
     motion_ready_at = float("inf")
-    preroll = MotionPreRoll(seconds=MOTION_PREROLL_SECONDS)
+    # An inference result may arrive up to eight seconds after capture.
+    preroll = MotionPreRoll(seconds=max(MOTION_PREROLL_SECONDS, MOTION_WARMUP_SECONDS + 9),
+                            max_bytes=16 * 1024 * 1024) if object_detector is not None else MotionPreRoll(seconds=MOTION_PREROLL_SECONDS)
     object_recorder = None
     pending_alerts = []
     if object_detector is not None:
@@ -1200,13 +1203,15 @@ def run_detection(
 
             if not ret and replay:
                 if replay_last_frame is not None and object_recorder is not None:
+                    instant_drain = (dict(instant_areas=instant_human_areas_provider(), submit_instant=False)
+                                     if instant_human_areas_provider else {})
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline and object_detector.has_pending(object_recorder.camera):
-                        checks = object_recorder.observe(replay_last_frame, time.monotonic(), False)
+                        checks = object_recorder.observe(replay_last_frame, time.monotonic(), False, **instant_drain)
                         if checks and replay_check_callback:
                             replay_check_callback(checks)
                         time.sleep(.05)
-                    checks = object_recorder.observe(replay_last_frame, time.monotonic(), False)
+                    checks = object_recorder.observe(replay_last_frame, time.monotonic(), False, **instant_drain)
                     if checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_detector.has_pending(object_recorder.camera):
@@ -1487,7 +1492,7 @@ def run_detection(
                 clip_path = motion_output_dir / f"{clip_prefix}_{safe_window_title}_{timestamp}.mp4"
                 height, width = annotated_frame.shape[:2]
                 raw_writer = create_video_writer(clip_path, fps, (width, height))
-                writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps)
+                writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps, lead_seconds=MOTION_PREROLL_SECONDS)
                 clip_path = writer.path
                 active_clip_path = clip_path
                 if upload_on_motion:
@@ -1556,7 +1561,9 @@ def run_detection(
 
             if object_recorder is not None:
                 try:
-                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected else None, motion_pair if motion_detected else None, captured_at=replay_capture_at)
+                    instant_options = (dict(instant_areas=instant_human_areas_provider())
+                                       if instant_human_areas_provider else {})
+                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected else None, motion_pair if motion_detected else None, captured_at=replay_capture_at, **instant_options)
                     if replay and checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_result_callback:

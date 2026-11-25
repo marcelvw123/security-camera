@@ -49,6 +49,8 @@ LOG_FILE = "security_camera_web.log"
 DEFAULT_MOTION_SENSITIVITY = 5
 EXCLUSIONS_FILE = Path(__file__).resolve().parent / "motion_exclusions.json"
 EXCLUSIONS_LOCK = threading.RLock()
+MAX_PRIORITY_AREAS = 4
+INSTANT_HUMAN_FILE = EXCLUSIONS_FILE.with_name("instant_human_areas.json")
 VEHICLE_AREAS_FILE = Path(__file__).resolve().parent / "vehicle_detection_areas.json"
 VEHICLE_AREAS_LOCK = threading.RLock()
 MOTION_INTERVALS_FILE = Path(__file__).resolve().parent / 'motion_record_intervals.json'
@@ -112,11 +114,12 @@ def save_vehicle_area(source_id, crop):
                 os.unlink(temporary)
 
 
-def load_exclusion_map():
+def load_exclusion_map(settings_file=None):
+    settings_file = settings_file or EXCLUSIONS_FILE
     with EXCLUSIONS_LOCK:
-        if not EXCLUSIONS_FILE.exists():
+        if not settings_file.exists():
             return {}
-        data = json.loads(EXCLUSIONS_FILE.read_text())
+        data = json.loads(settings_file.read_text())
         if not isinstance(data, dict):
             raise ValueError("Invalid saved exclusion settings")
         for areas in data.values():
@@ -124,20 +127,21 @@ def load_exclusion_map():
         return data
 
 
-def save_camera_exclusions(source_id, areas):
+def save_camera_exclusions(source_id, areas, settings_file=None):
+    settings_file = settings_file or EXCLUSIONS_FILE
     FrameDifferenceMotion.validate_exclusions(areas)
     with EXCLUSIONS_LOCK:
-        data = load_exclusion_map()
+        data = load_exclusion_map(settings_file)
         data[source_id] = areas
-        EXCLUSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=EXCLUSIONS_FILE.parent, prefix=".motion_exclusions_", delete=False) as out:
+            with tempfile.NamedTemporaryFile(mode="w", dir=settings_file.parent, prefix=".motion_exclusions_", delete=False) as out:
                 temporary = out.name
                 json.dump(data, out)
                 out.flush()
                 os.fsync(out.fileno())
-            os.replace(temporary, EXCLUSIONS_FILE)
+            os.replace(temporary, settings_file)
         finally:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
@@ -194,6 +198,7 @@ class WorkerState:
     started_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     excluded_areas: list = field(default_factory=list)
     vehicle_area: list = field(default_factory=list)
+    instant_human_areas: list = field(default_factory=list)
     exclusions_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def current_exclusions(self):
@@ -212,6 +217,14 @@ class WorkerState:
     def set_exclusions(self, areas):
         with self.exclusions_lock:
             self.excluded_areas = [list(area) for area in areas]
+
+    def current_instant_human_areas(self):
+        with self.exclusions_lock:
+            return [list(area) for area in self.instant_human_areas]
+
+    def set_instant_human_areas(self, areas):
+        with self.exclusions_lock:
+            self.instant_human_areas = [list(area) for area in areas]
 
     def current_vehicle_area(self):
         with self.exclusions_lock:
@@ -264,6 +277,7 @@ class WebAppState:
                     "started_at": worker.started_at,
                     "excluded_areas": worker.current_exclusions(),
                     "vehicle_area": worker.current_vehicle_area(),
+                    "instant_human_areas": worker.current_instant_human_areas(),
                 }
                 for worker in self.workers.values()
             ]
@@ -417,6 +431,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             excluded_areas=excluded_areas,
             motion_algorithm=motion_algorithm,
             exclusions_provider=worker.current_exclusions,
+            instant_human_areas_provider=worker.current_instant_human_areas,
             object_detector=OBJECT_DETECTOR,
             object_status_callback=lambda value: update_object_status(worker, value),
             object_source_id=worker.source_id,
@@ -462,10 +477,12 @@ def start_camera(payload, restore=False):
     if exclusions is None or restore:
         exclusions = load_exclusion_map().get(stream.stream_id, [])
     FrameDifferenceMotion.validate_exclusions(exclusions)
+    instant_areas = load_exclusion_map(INSTANT_HUMAN_FILE).get(stream.stream_id, [])
     vehicle_area = load_vehicle_areas().get(stream.stream_id, LocalVehicleVerifier.default_crop(stream.stream_id))
     worker = WorkerState(source_id=stream.stream_id, label=stream.label, stop_event=threading.Event(),
                          thread=None, kind="camera", sensitivity=sensitivity, motion_algorithm=algorithm,
-                         motion_record_interval_seconds=record_interval, excluded_areas=exclusions, vehicle_area=vehicle_area)
+                         motion_record_interval_seconds=record_interval, excluded_areas=exclusions, vehicle_area=vehicle_area,
+                         instant_human_areas=instant_areas)
     worker.thread = threading.Thread(target=run_camera_worker,
         args=(worker, stream, settings, sensitivity, exclusions, algorithm),
         kwargs={"verification_code": verification_code}, daemon=True)
@@ -814,6 +831,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_stream_stop()
         if parsed.path == "/api/stream/recording-interval":
             return self.handle_recording_interval()
+        if parsed.path == "/api/stream/instant-human-area":
+            return self.handle_stream_instant_human_area()
         if parsed.path == "/api/stream/exclusions":
             return self.handle_stream_exclusions()
         if parsed.path == "/api/stream/vehicle-area":
@@ -933,6 +952,26 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             logging.warning("Could not save motion exclusions: %s", type(exc).__name__)
             return self.send_json({"error": "Could not save exclusion areas; check the rectangles and storage."}, HTTPStatus.BAD_REQUEST)
         self.send_json({"source_id": source_id, "excluded_areas": worker.current_exclusions()})
+
+    def handle_stream_instant_human_area(self):
+        payload = self.read_json()
+        source_id = str(payload.get("source_id", "")).strip()
+        areas = payload.get("instant_human_areas")
+        if areas is None and isinstance(payload.get("instant_human_area"), list):
+            area = payload["instant_human_area"]
+            areas = [area] if area else []
+        worker = APP_STATE.get_worker(source_id)
+        if worker is None:
+            return self.send_json({"error": "Camera is not running."}, HTTPStatus.NOT_FOUND)
+        if not isinstance(areas, list) or len(areas) > MAX_PRIORITY_AREAS:
+            return self.send_json({"error": f"Draw up to {MAX_PRIORITY_AREAS} priority areas."}, HTTPStatus.BAD_REQUEST)
+        try:
+            save_camera_exclusions(source_id, areas, INSTANT_HUMAN_FILE)
+            worker.set_instant_human_areas(areas)
+        except (ValueError, OSError):
+            logging.exception("Could not save the priority areas")
+            return self.send_json({"error": "Could not save the priority areas."}, HTTPStatus.BAD_REQUEST)
+        self.send_json({"source_id": source_id, "instant_human_areas": worker.current_instant_human_areas()})
 
     def handle_stream_vehicle_area(self):
         payload = self.read_json()
@@ -1539,6 +1578,8 @@ INDEX_HTML = r"""<!doctype html>
       <section>
         <h2>Test an image or clip</h2>
         <p class="status">Tests use default motion settings (sensitivity 5, no excluded areas). Choose where to start. Motion needs video; object and scenario tests skip motion. Scenario testing first identifies objects in the image. No WhatsApp is sent. Videos run at recording speed and may slow live detection. Test files stay on this Pi, separate from the live archive.</p>
+        <label for="clipTestCamera">Camera settings</label>
+        <select id="clipTestCamera"><option value="">None (default settings)</option></select>
         <label for="clipTestStage">Start at</label>
         <select id="clipTestStage"><option value="motion">Motion → Object → Scenario (video only)</option><option value="object">Object → Scenario</option><option value="scenario">Scenario (with object detection)</option></select>
         <label for="clipTestTime">When was the image or clip recorded? (South Africa time)</label>
@@ -1598,7 +1639,7 @@ INDEX_HTML = r"""<!doctype html>
   <dialog id="zoneDialog" class="zone-dialog" aria-labelledby="zoneTitle">
     <h2 id="zoneTitle">Draw excluded areas</h2>
     <p id="zoneHelp" class="zone-help">Drag on the image to add rectangles. All motion inside a shaded area is ignored, including people and vehicles.</p>
-    <div class="zone-stage"><img id="zoneImage" alt="Live camera view"><canvas id="zoneCanvas" width="1000" height="1000" aria-label="Draw exclusion rectangles on the live camera image"></canvas></div>
+    <div class="zone-stage"><img id="zoneImage" alt="Live camera view"><canvas id="zoneCanvas" width="1000" height="1000" aria-label="Draw a detection or exclusion area on the live camera image"></canvas></div>
     <div id="zoneStatus" class="status" role="status"></div>
     <div class="actions"><button id="zoneUndo" type="button" class="secondary">Undo</button><button id="zoneRemove" type="button" class="secondary">Remove selected</button><button id="zoneClear" type="button" class="secondary">Clear all</button><button id="zoneCancel" type="button" class="secondary">Cancel</button><button id="zoneSave" type="button">Save areas</button></div>
   </dialog>
@@ -1706,7 +1747,7 @@ INDEX_HTML = r"""<!doctype html>
       `).join("");
     }
 
-    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120) {
+    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = []) {
       const existing = state.previews.get(sourceId);
       if (existing) {
         existing.label = label;
@@ -1718,11 +1759,12 @@ INDEX_HTML = r"""<!doctype html>
         existing.objectStatus = objectStatus;
         existing.sensitivity = sensitivity;
         existing.vehicleArea = vehicleArea;
+        existing.instantHumanAreas = instantHumanAreas;
         existing.objectProcessing = objectProcessing;
         existing.detectedObjects = detectedObjects;
         existing.motionRecordInterval = motionRecordInterval;
       } else {
-        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval });
+        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas });
       }
       renderPreviews();
     }
@@ -1749,6 +1791,7 @@ INDEX_HTML = r"""<!doctype html>
               </button>
               ${preview.previewEnabled ? `<button class="secondary" data-zone-id="${encodeURIComponent(preview.sourceId)}">Excluded areas</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-vehicle-zone-id="${encodeURIComponent(preview.sourceId)}">Vehicle area</button>` : ""}
+              ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Priority areas (${preview.instantHumanAreas.length})</button>` : ""}
               <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
@@ -1969,6 +2012,7 @@ INDEX_HTML = r"""<!doctype html>
     let zoneSelected = -1;
     let zoneAction = null;
     let zoneHistory = [];
+    let savedPriorityAreas = "";
 
     function zoneSnapshot() { return zoneAreas.map((area) => [...area]); }
     function zoneRemember() { zoneHistory.push(zoneSnapshot()); if (zoneHistory.length > 30) zoneHistory.shift(); }
@@ -2036,6 +2080,12 @@ INDEX_HTML = r"""<!doctype html>
         }
       }
       if (zoneStart && zoneCurrent) draw(zoneRectangle(zoneStart, zoneCurrent), true);
+      if (zoneMode === 'instant' && !zoneAction && JSON.stringify(zoneAreas) === savedPriorityAreas) {
+        $("zoneStatus").textContent = zoneAreas.length === 1 ? '1 priority area saved.' : `${zoneAreas.length} priority areas saved.`;
+        $("zoneCancel").textContent = 'Close';
+        return;
+      }
+      $("zoneCancel").textContent = 'Cancel';
       $("zoneStatus").textContent = zoneMode === 'vehicle' ? (zoneAreas.length ? 'Vehicle area selected. Save to apply.' : 'No area drawn: the whole camera view will be checked.') : `${zoneAreas.length} area(s) selected. Save to apply.`;
     }
 
@@ -2049,12 +2099,13 @@ INDEX_HTML = r"""<!doctype html>
       if (!preview || !preview.previewEnabled) return;
       zoneCamera = sourceId;
       zoneMode = mode;
-      zoneAreas = mode === 'vehicle' ? [[...(preview.vehicleArea || [0,0,1,1])]] : (preview.excludedAreas || []).map((area) => [...area]);
+      zoneAreas = mode === 'vehicle' ? [[...(preview.vehicleArea || [0,0,1,1])]] : mode === 'instant' ? (preview.instantHumanAreas || []).map((area) => [...area]) : (preview.excludedAreas || []).map((area) => [...area]);
       zoneSelected = zoneAreas.length - 1;
+      savedPriorityAreas = mode === 'instant' ? JSON.stringify(zoneAreas) : "";
       zoneAction = null; zoneHistory = [];
       zoneStart = zoneCurrent = null;
-      $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : 'Excluded areas'} — ${preview.label}`;
-      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
+      $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : mode === 'instant' ? 'Priority area' : 'Excluded areas'} — ${preview.label}`;
+      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Draw up to four areas. Each can trigger an alert at any time. Select an area to move, resize, or remove it.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
       $("zoneImage").src = `/preview/${encodeURIComponent(sourceId)}`;
       $("zoneDialog").showModal();
       drawZones();
@@ -2090,7 +2141,8 @@ INDEX_HTML = r"""<!doctype html>
         const area = zoneRectangle(zoneStart, zonePoint(event));
         if (area[2] >= .005 && area[3] >= .005) {
           if (zoneMode === 'vehicle') zoneAreas = [area];
-          else if (zoneAreas.length < 20) zoneAreas.push(area);
+          else if (zoneAreas.length < (zoneMode === 'instant' ? 4 : 20)) zoneAreas.push(area);
+          else $("zoneStatus").textContent = 'Remove an area before adding another.';
           zoneSelected = zoneAreas.length - 1;
         } else zoneHistory.pop();
       } else {
@@ -2107,14 +2159,27 @@ INDEX_HTML = r"""<!doctype html>
     $("zoneDialog").addEventListener("cancel", (event) => { event.preventDefault(); closeZoneEditor(); });
     $("zoneSave").addEventListener("click", async () => {
       if (!zoneCamera) return;
+      const camera = zoneCamera, mode = zoneMode, areas = zoneSnapshot();
       $("zoneSave").disabled = true;
       try {
-        const data = zoneMode === 'vehicle'
-          ? await jsonFetch("/api/stream/vehicle-area", {source_id:zoneCamera, vehicle_area:zoneAreas[0] || [0,0,1,1]})
-          : await jsonFetch("/api/stream/exclusions", {source_id:zoneCamera, excluded_areas:zoneAreas});
-        const preview = state.previews.get(zoneCamera);
-        if (preview) { if (zoneMode === 'vehicle') preview.vehicleArea = data.vehicle_area; else preview.excludedAreas = data.excluded_areas; }
-        closeZoneEditor();
+        const data = mode === 'vehicle'
+          ? await jsonFetch("/api/stream/vehicle-area", {source_id:camera, vehicle_area:areas[0] || [0,0,1,1]})
+          : mode === 'instant'
+            ? await jsonFetch("/api/stream/instant-human-area", {source_id:camera, instant_human_areas:areas})
+            : await jsonFetch("/api/stream/exclusions", {source_id:camera, excluded_areas:areas});
+        const preview = state.previews.get(camera);
+        if (preview) { if (mode === 'vehicle') preview.vehicleArea = data.vehicle_area; else if (mode === 'instant') preview.instantHumanAreas = data.instant_human_areas; else preview.excludedAreas = data.excluded_areas; }
+        if (mode === 'instant') {
+          renderPreviews();
+          if (zoneCamera === camera && zoneMode === mode) {
+            savedPriorityAreas = JSON.stringify(data.instant_human_areas);
+            if (!zoneAction && JSON.stringify(zoneAreas) === JSON.stringify(areas)) {
+              zoneAreas = data.instant_human_areas.map(area => [...area]);
+              zoneHistory = [];
+            }
+            drawZones();
+          }
+        } else if (zoneCamera === camera && zoneMode === mode) closeZoneEditor();
       } catch (error) {
         $("zoneStatus").textContent = error.message;
       } finally {
@@ -2182,8 +2247,17 @@ INDEX_HTML = r"""<!doctype html>
         const response = await fetch("/api/workers");
         const data = await response.json();
         const activeIds = new Set(data.workers.map((worker) => worker.source_id));
+        const cameraSelect = $("clipTestCamera");
+        const selectedCamera = cameraSelect.value;
+        const cameraOptions = data.workers.map(worker => [worker.source_id, worker.label]);
+        if (JSON.stringify(cameraOptions) !== cameraSelect.dataset.options) {
+          cameraSelect.replaceChildren(new Option("None (default settings)", ""));
+          for (const [id, label] of cameraOptions) cameraSelect.add(new Option(label, id));
+          cameraSelect.value = activeIds.has(selectedCamera) ? selectedCamera : "";
+          cameraSelect.dataset.options = JSON.stringify(cameraOptions);
+        }
         for (const worker of data.workers) {
-          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds);
+          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || []);
         }
         for (const sourceId of Array.from(state.previews.keys())) {
           if (!activeIds.has(sourceId)) state.previews.delete(sourceId);
@@ -2202,7 +2276,7 @@ INDEX_HTML = r"""<!doctype html>
     function renderClipTest(job) {
       if (!job) return;
       const progress = job.duration ? `${Math.round(job.position)} / ${Math.round(job.duration)} seconds` : `${Math.round(job.position)} seconds`;
-      $('clipTestStatus').textContent = `Test ${job.status} · started at ${job.stage || 'motion'} · ${progress} · ${job.motion_checks} motion checks · ${job.object_checks} object checks${job.error ? ` · ${job.error}` : ''}`;
+      $('clipTestStatus').textContent = `Test ${job.status} · started at ${job.stage || 'motion'} · ${job.camera || 'Default test settings'} · ${progress} · ${job.motion_checks} motion checks · ${job.object_checks} object checks${job.error ? ` · ${job.error}` : ''}`;
       $('clipTestStart').disabled = ['uploading', 'running'].includes(job.status);
       const detailsWereOpen = Boolean($('clipTestResults').querySelector('.clip-test-checks')?.open);
       const files = (job.files || []).map(file => `<a href="${escapeAttribute(file.url)}" target="_blank" rel="noreferrer">${escapeHtml(file.kind)}: ${escapeHtml(file.name)}</a>`).join('');
@@ -2235,6 +2309,7 @@ INDEX_HTML = r"""<!doctype html>
       $('clipTestStatus').textContent = 'Uploading clip…';
       try {
         const query = new URLSearchParams({recorded_at:recorded, filename:file.name, stage:$('clipTestStage').value});
+        if ($('clipTestCamera').value) query.set('camera', $('clipTestCamera').value);
         const response = await fetch(`/api/clip-test?${query}`, {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:file});
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Clip upload failed.');
@@ -2345,6 +2420,7 @@ INDEX_HTML = r"""<!doctype html>
       const previewEnabled = event.target.dataset.previewEnabled;
       const mediaFolder = event.target.dataset.mediaFolder;
       const zoneId = event.target.dataset.zoneId;
+      const instantZoneId = event.target.dataset.instantZoneId;
       const vehicleZoneId = event.target.dataset.vehicleZoneId;
       const intervalId = event.target.dataset.motionIntervalId;
       if (startIndex !== undefined) startStream(Number(startIndex));
@@ -2352,6 +2428,7 @@ INDEX_HTML = r"""<!doctype html>
       if (previewId !== undefined) setPreviewEnabled(decodeURIComponent(previewId), previewEnabled === "1");
       if (mediaFolder !== undefined) loadMedia(mediaFolder);
       if (zoneId !== undefined) openZoneEditor(decodeURIComponent(zoneId));
+      if (instantZoneId !== undefined) openZoneEditor(decodeURIComponent(instantZoneId), 'instant');
       if (vehicleZoneId !== undefined) openZoneEditor(decodeURIComponent(vehicleZoneId), 'vehicle');
       if (intervalId !== undefined) openMotionInterval(decodeURIComponent(intervalId));
     });

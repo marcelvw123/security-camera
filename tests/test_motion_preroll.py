@@ -41,6 +41,26 @@ class PreRollTests(unittest.TestCase):
 
 
 class AsyncWriterTests(unittest.TestCase):
+    def test_delayed_trigger_is_written_at_its_recorded_offset(self):
+        def frame(value):
+            return np.full((10, 10, 3), value, np.uint8)
+
+        preroll = MotionPreRoll(seconds=14, sample_fps=1)
+        for second in range(10):
+            preroll.add(second, frame(second * 10))
+        target = MagicMock()
+        target.path = '/tmp/test.mp4'
+        exact = frame(63)
+        writer = AsyncPreRollWriter(target, preroll, 9, 10, exact_trigger=(6.25, exact))
+        writer.write(frame(90))
+        writer.release()
+        frames = [call.args[0] for call in target.write.call_args_list]
+        index = round(writer.trigger_offset_seconds * 10)
+        self.assertGreaterEqual(writer.trigger_offset_seconds, 5)
+        self.assertIs(frames[index], exact)
+        self.assertLess(frames[index - 1].mean(), exact.mean())
+        self.assertGreater(frames[-1].mean(), exact.mean())
+
     def test_capture_can_queue_live_frame_while_preroll_is_written(self):
         started, unblock = threading.Event(), threading.Event()
         target = MagicMock()

@@ -117,6 +117,7 @@ class ClipReplay:
         source_id = 'replay:' + self.job['id']
         exclusions = worker.current_exclusions()
         vehicle_area = worker.current_vehicle_area()
+        instant_areas = worker.current_instant_human_areas()
         if isinstance(detector.remote_shadow, LocalVehicleVerifier):
             detector.remote_shadow.set_crop(source_id, vehicle_area)
         def progress(position, duration):
@@ -143,11 +144,12 @@ class ClipReplay:
                         motion_sensitivity=worker.sensitivity, excluded_areas=exclusions,
                         motion_algorithm=algorithm, object_detector=detector, object_source_id=source_id,
                         motion_record_interval_seconds=worker.motion_record_interval_seconds,
+                        instant_human_areas_provider=(lambda: instant_areas) if instant_areas else None,
                         replay={'path': path, 'recorded_at': recorded_at, 'motion_dir': path.parent/'motion',
                                 'object_dir': path.parent/'object'}, replay_progress_callback=progress,
                         replay_check_callback=checks)
                 else:
-                    self._run_scene(path, recorded_at, detector, source_id, progress, checks)
+                    self._run_scene(path, recorded_at, detector, source_id, progress, checks, instant_areas)
                 with self.lock:
                     self.job['status'] = 'cancelled' if self.stop_event.is_set() else 'complete'
                     self._persist()
@@ -157,7 +159,7 @@ class ClipReplay:
         self.thread = threading.Thread(target=execute, name='clip-replay', daemon=True)
         self.thread.start()
 
-    def _run_scene(self, path, recorded_at, detector, source_id, progress, checks):
+    def _run_scene(self, path, recorded_at, detector, source_id, progress, checks, instant_areas=None):
         import cv2
         last_events = {}
         image_dir = path.parent / 'object' / 'detection_frames'
@@ -212,6 +214,10 @@ class ClipReplay:
             if detector.has_pending(source_id) and not self.stop_event.is_set():
                 raise RuntimeError('Object detection did not finish')
 
+        def submit(frame, timestamp, captured_at):
+            options = {'instant_areas': instant_areas} if instant_areas else {}
+            return detector.submit_scene(source_id, frame, timestamp, captured_at, **options)
+
         try:
             if path.suffix.lower() in ('.jpg','.jpeg','.png'):
                 frame = cv2.imread(str(path))
@@ -219,7 +225,7 @@ class ClipReplay:
                     raise ValueError('Could not decode image')
                 if frame.shape[0] * frame.shape[1] > 24000000:
                     raise ValueError('Image exceeds supported resolution')
-                if not detector.submit_scene(source_id, frame, time.monotonic(), recorded_at.isoformat()):
+                if not submit(frame, time.monotonic(), recorded_at.isoformat()):
                     raise RuntimeError('Object detector is unavailable')
                 finish()
                 return
@@ -248,7 +254,7 @@ class ClipReplay:
                         progress(position, duration)
                     collect()
                     captured_at = (recorded_at + timedelta(seconds=position)).isoformat()
-                    detector.submit_scene(source_id, frame, time.monotonic(), captured_at)
+                    submit(frame, time.monotonic(), captured_at)
                 finish()
             finally:
                 cap.release()

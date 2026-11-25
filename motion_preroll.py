@@ -39,22 +39,32 @@ class MotionPreRoll:
         while self.frames and (self.frames[0][0] < cutoff or self.total_bytes > self.max_bytes):
             self.total_bytes -= len(self.frames.popleft()[1])
 
-    def write_before(self, writer, trigger_time, fps):
+    def write_before(self, writer, trigger_time, fps, *, exact_trigger=None, on_trigger=None):
         """Write buffered frames before trigger at the clip FPS; return seconds written.
 
         Frames are sampled sparsely and repeated to preserve elapsed time. Omit the
         trigger frame itself because the caller writes it in the normal live path.
         """
         frames = [(t, data) for t, data in self.frames if trigger_time-self.seconds <= t < trigger_time]
+        if exact_trigger is not None:
+            captured_at, frame = exact_trigger
+            frames = [(t, data) for t, data in frames if t != captured_at]
+            frames.append((captured_at, frame))
+            frames.sort(key=lambda item: item[0])
         if not frames or fps <= 0:
             return 0.0
         count = 0
         for i, (timestamp, data) in enumerate(frames):
             end = frames[i + 1][0] if i + 1 < len(frames) else trigger_time
-            decoded = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            exact = isinstance(data, np.ndarray)
+            decoded = data if exact else cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
             if decoded is None:
                 continue
             frame_count = max(0, int(round((end - timestamp) * fps)))
+            if exact:
+                if on_trigger:
+                    on_trigger(count / fps)
+                frame_count = max(1, frame_count)
             for _ in range(frame_count):
                 writer.write(decoded)
             count += frame_count
@@ -68,7 +78,7 @@ class AsyncPreRollWriter:
     The byte limit is per camera; a single oversized frame is allowed when empty.
     """
     def __init__(self, writer, preroll, trigger_time, fps,
-                 max_queue_bytes=48 * 1024 * 1024, max_frames=32):
+                 max_queue_bytes=48 * 1024 * 1024, max_frames=32, *, lead_seconds=None, exact_trigger=None):
         import threading
         if max_queue_bytes <= 0 or max_frames <= 0:
             raise ValueError('invalid video write queue limits')
@@ -82,15 +92,21 @@ class AsyncPreRollWriter:
         self.closed = False
         self.error = None
         self.buffered_seconds = 0.0
-        snapshot = MotionPreRoll(preroll.seconds, 1 / preroll.interval, preroll.max_bytes)
+        self.trigger_offset_seconds = None
+        seconds = preroll.seconds if lead_seconds is None else lead_seconds
+        snapshot = MotionPreRoll(seconds, 1 / preroll.interval, preroll.max_bytes)
         snapshot.frames = deque(preroll.frames)
         snapshot.total_bytes = preroll.total_bytes
-        self.thread = threading.Thread(target=self._run, args=(snapshot, trigger_time, fps), daemon=True)
+        self.thread = threading.Thread(target=self._run, args=(snapshot, trigger_time, fps, exact_trigger), daemon=True)
         self.thread.start()
 
-    def _run(self, preroll, trigger_time, fps):
+    def _set_trigger_offset(self, offset):
+        self.trigger_offset_seconds = offset
+
+    def _run(self, preroll, trigger_time, fps, exact_trigger):
         try:
-            self.buffered_seconds = preroll.write_before(self.writer, trigger_time, fps)
+            self.buffered_seconds = preroll.write_before(
+                self.writer, trigger_time, fps, exact_trigger=exact_trigger, on_trigger=self._set_trigger_offset)
             while True:
                 with self.condition:
                     while not self.queue and not self.closed:

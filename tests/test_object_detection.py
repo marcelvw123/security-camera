@@ -64,6 +64,33 @@ class ObjectClipTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_instant_area_alerts_on_first_sample_without_motion_and_rearms(self):
+        detector = MagicMock()
+        frame = np.zeros((100, 100, 3), np.uint8)
+        areas = [[.1, .1, .3, .3], [.6, .6, .3, .3]]
+        person = {'label':'person','box':[15,15,25,35],'confidence':.9}
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(), MagicMock(),
+                                          MagicMock(), min_free_bytes=0, send_alerts=False)
+            with patch('motion_preroll.AsyncPreRollWriter') as writer:
+                writer.return_value.path = Path(directory) / 'clip.mp4'
+                cases = [(1, [[person], []], [areas[0]]),
+                         (2, [[person], [person]], [areas[1]]),
+                         (3, [[person], [person]], []),
+                         (5, [[], [person]], []),
+                         (6, [[person], [person]], [areas[0]])]
+                for t, people, expected in cases:
+                    detector.take.return_value = (t, 100, [], frame, {
+                        'instant_areas': areas, 'instant_people_by_area': people,
+                        'captured_at': '2026-11-25T12:00:00+02:00'})
+                    checks = recorder.observe(frame, t, False, instant_areas=areas)
+                    self.assertEqual([event['scenario'] for event in checks[0][3]],
+                                     ['instant_human'] if expected else [])
+                    if expected:
+                        self.assertEqual(checks[0][3][0]['triggered_priority_areas'], expected)
+            self.assertEqual(detector.submit.call_args.kwargs['instant_areas'], areas)
+
+
     def test_idle_baseline_does_not_write_detection_images_or_start_clips(self):
         detector = MagicMock()
         frame = np.zeros((100,100,3), np.uint8)

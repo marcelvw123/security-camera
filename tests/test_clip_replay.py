@@ -17,6 +17,7 @@ class ClipReplayTests(unittest.TestCase):
             manager = ClipReplay(directory)
             worker = MagicMock(label='Front', sensitivity=2)
             worker.current_exclusions.return_value = [[0,0,.2,.2]]
+            worker.current_instant_human_areas.return_value = [[.3,.2,.2,.2], [.7,.4,.2,.2]]
             detector = MagicMock()
             detector.remote_shadow = None
             path, recorded_at = manager.reserve(worker, '2026-11-20T22:15:00', '.mp4')
@@ -30,6 +31,7 @@ class ClipReplayTests(unittest.TestCase):
                 self.assertEqual(manager.snapshot()['status'], 'complete')
                 self.assertEqual(run.call_args.kwargs['motion_sensitivity'], 2)
                 self.assertEqual(run.call_args.kwargs['excluded_areas'], [[0,0,.2,.2]])
+                self.assertEqual(run.call_args.kwargs['instant_human_areas_provider'](), [[.3,.2,.2,.2], [.7,.4,.2,.2]])
                 self.assertEqual(run.call_args.kwargs['replay']['recorded_at'], recorded_at)
 
     def test_records_unsuccessful_object_checks_for_diagnosis(self):
@@ -198,6 +200,7 @@ class StageSelectionTests(unittest.TestCase):
             def remove(self,camera):pass
         with tempfile.TemporaryDirectory() as directory:
             manager=ClipReplay(directory);worker=MagicMock(label='Camera');detector=Detector()
+            worker.current_instant_human_areas.return_value = []
             path,recorded=manager.reserve(worker,'2026-11-20T22:15','.jpg','object')
             self.assertTrue(cv2.imwrite(str(path),np.zeros((64,64,3),dtype=np.uint8)))
             with patch('clip_replay.run_detection') as motion, patch('object_alerts.queue_object_alert') as notify, \

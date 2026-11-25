@@ -71,6 +71,32 @@
       },
       "observed_alert": null,
       "expected_alerts": ["two_or_more_people"]
+    },
+    {
+      "id": "overnight-car-person-20261125",
+      "recorded_at": "2026-11-25T03:11:54+02:00",
+      "replay_settings": {
+        "motion_algorithm": "difference",
+        "sensitivity": 5,
+        "exclusions": []
+      },
+      "clip": {
+        "container": "camera-replay-fixtures",
+        "blob": "training-clips/WhatsApp Video 2026-11-25 at 20.07.05.mp4",
+        "etag": "\"0x8DF4B2148B2A2D1\"",
+        "sha256": "84e7b8fb42d2eb320be9c4b3fa09787616aa65dac2ac7931d8e232709263d3d2"
+      },
+      "review": {
+        "notes": "Two people get out of a car overnight. A single-person alert is sufficient."
+      },
+      "expected_alerts": [
+        "one_person_overnight"
+      ],
+      "expected_alert_alternatives": [
+        [
+          "two_or_more_people"
+        ]
+      ]
     }
   ]
 }
