@@ -5,7 +5,7 @@ import threading
 import time
 import os
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,16 +79,19 @@ class VehicleDetectionGate:
 
 
 class SharedObjectDetector:
-    """At most one pending frame per camera; inference never blocks capture."""
+    """Analyze samples from all cameras in the order they were submitted."""
+
+    QUEUE_CAPACITY = 8
+
     def __init__(self, model_path, interval=1.0):
         self.model_path = Path(model_path)
         self.weak_model_path = os.getenv('WEAK_MOTION_MODEL', '').strip()
         self.interval = interval
         self.condition = threading.Condition()
-        self.pending = OrderedDict()
+        self.pending = deque()
         self.results = {}
+        self.dropped = 0
         self.last_submitted = {}
-        self.last_crop_submitted = {}
         self.generations = {}
         self.processing_camera = None
         self.processing_started = None
@@ -103,37 +106,59 @@ class SharedObjectDetector:
         crop = select_motion_crop(motion_boxes, frame.shape[1], frame.shape[0])
         if crop is None and not instant_areas:
             return
-        with self.condition:
-            if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
-                return
-            self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
-                                    list(motion_boxes or []), motion_pair, captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
-            self.condition.notify()
+        return self._enqueue(camera, frame, timestamp, crop, motion_boxes, motion_pair,
+                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
+        return self._enqueue(camera, frame, timestamp, None, None, None, captured_at, 'scene', instant_areas)
+
+    def _enqueue(self, camera, frame, timestamp, crop, motion_boxes, motion_pair, captured_at, mode, instant_areas):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
             self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
-                                    None, [], None, captured_at, 'scene', instant_areas)
+            if len(self.pending) >= self.QUEUE_CAPACITY:
+                self.dropped += 1
+                return False
+            sample = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
+                      list(motion_boxes or []), motion_pair, captured_at, mode, instant_areas)
+            self.pending.append((camera, time.monotonic(), sample))
             self.condition.notify()
             return True
 
     def take(self, camera):
         with self.condition:
-            return self.results.pop(camera, None)
+            queue = self.results.get(camera)
+            if not queue:
+                return None
+            result = queue.popleft()
+            if not queue:
+                self.results.pop(camera)
+            return result
+
+    def queue_snapshot(self):
+        with self.condition:
+            now = time.monotonic()
+            return {
+                'status': self.health(),
+                'processing_camera': self.processing_camera,
+                'processing_seconds': (
+                    round(now - self.processing_started, 1) if self.processing_started is not None else None
+                ),
+                'waiting': [{'camera': camera, 'seconds': round(now - enqueued_at, 1)}
+                            for camera, enqueued_at, _ in self.pending],
+                'capacity': self.QUEUE_CAPACITY,
+                'dropped': self.dropped,
+            }
 
     def remove(self, camera):
         if self.remote_shadow:
             self.remote_shadow.remove(camera)
         with self.condition:
-            self.pending.pop(camera, None)
+            self.pending = deque(item for item in self.pending if item[0] != camera)
             self.results.pop(camera, None)
             self.last_submitted.pop(camera, None)
-            self.last_crop_submitted.pop(camera, None)
             self.generations[camera] = self.generations.get(camera, 0) + 1
 
     def take_remote(self, camera):
@@ -150,7 +175,8 @@ class SharedObjectDetector:
 
     def has_pending(self, camera):
         with self.condition:
-            return camera in self.pending or self.processing_camera == camera or camera in self.results
+            return (self.processing_camera == camera or camera in self.results
+                    or any(item[0] == camera for item in self.pending))
 
     def health(self):
         with self.condition:
@@ -180,7 +206,8 @@ class SharedObjectDetector:
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
-                    camera, (frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas) = self.pending.popitem(last=False)
+                    camera, _, sample = self.pending.popleft()
+                    frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
                 if camera not in gates or gates[camera][0] != generation:
@@ -222,8 +249,12 @@ class SharedObjectDetector:
                     self.processing_camera = None
                     self.processing_started = None
                     if generation == self.generations.get(camera, 0):
-                        self.results[camera] = (timestamp, frame.shape[1], detections,
-                                                frame if detections or mode == 'scene' else None, crop_result)
+                        queue = self.results.setdefault(camera, deque())
+                        if len(queue) < self.QUEUE_CAPACITY:
+                            queue.append((timestamp, frame.shape[1], detections,
+                                          frame if detections or mode == 'scene' else None, crop_result))
+                        else:
+                            self.dropped += 1
         except Exception:
             logging.exception('Object detection stopped')
             with self.condition:

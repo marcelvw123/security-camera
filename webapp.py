@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from app_config import load_dotenv
+from auto_motion_sensitivity import AutoMotionSensitivity
 from camera_discovery import DiscoveredStream, discover_nvr_streams
 from camera_registry import CameraRegistry
 from archive_client import archive_request, list_archive
@@ -183,6 +184,7 @@ class WorkerState:
     thread: threading.Thread
     kind: str
     sensitivity: int = 5
+    adaptive_motion: AutoMotionSensitivity | None = None
     motion_algorithm: str = "difference"
     motion_record_interval_seconds: int = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
     status: str = "starting"
@@ -200,6 +202,29 @@ class WorkerState:
     vehicle_area: list = field(default_factory=list)
     instant_human_areas: list = field(default_factory=list)
     exclusions_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def set_auto_sensitivity(self, enabled, manual_level):
+        with self.condition:
+            if enabled == (self.adaptive_motion is not None):
+                return
+            self.sensitivity = manual_level
+            self.adaptive_motion = AutoMotionSensitivity(manual_level) if enabled else None
+
+    def observe_motion(self, now, motion):
+        with self.condition:
+            if self.adaptive_motion is not None:
+                self.sensitivity = self.adaptive_motion.observe(now, motion)
+
+    def note_motion_recording(self):
+        with self.condition:
+            if self.adaptive_motion is not None:
+                self.adaptive_motion.note_recording()
+
+    def motion_sensitivity_status(self):
+        with self.condition:
+            tuning = self.adaptive_motion
+            return {"sensitivity": self.sensitivity, "auto_sensitivity": tuning is not None,
+                    "sensitivity_reason": tuning.reason if tuning else None}
 
     def current_exclusions(self):
         with self.exclusions_lock:
@@ -262,7 +287,7 @@ class WebAppState:
                     "source_id": worker.source_id,
                     "label": worker.label,
                     "kind": worker.kind,
-                    "sensitivity": worker.sensitivity,
+                    **worker.motion_sensitivity_status(),
                     "motion_algorithm": worker.motion_algorithm,
                     "motion_record_interval_seconds": worker.motion_record_interval_seconds,
                     "status": worker.status,
@@ -438,6 +463,9 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_result_callback=worker.record_objects,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
+            motion_sensitivity_provider=lambda: worker.sensitivity,
+            motion_sample_callback=worker.observe_motion,
+            motion_recording_started=worker.note_motion_recording,
             capture_factory=(lambda url: __import__("hikvision_capture").HikvisionCapture(url, verification_code)) if verification_code else None,
         )
     except Exception as exc:
@@ -468,6 +496,9 @@ def start_camera(payload, restore=False):
         if not Path(node).is_file():
             raise ValueError("Encrypted Hikvision cameras require Node.js on the Pi.")
     sensitivity = parse_sensitivity(payload.get("sensitivity"))
+    auto_sensitivity = payload.get("auto_sensitivity", False)
+    if not isinstance(auto_sensitivity, bool):
+        raise ValueError("Auto sensitivity must be on or off.")
     saved_interval = load_motion_record_intervals().get(stream.stream_id)
     record_interval = parse_motion_record_interval(saved_interval if saved_interval is not None else payload.get("motion_record_interval_seconds"))
     algorithm = payload.get("motion_algorithm", "difference")
@@ -483,6 +514,7 @@ def start_camera(payload, restore=False):
                          thread=None, kind="camera", sensitivity=sensitivity, motion_algorithm=algorithm,
                          motion_record_interval_seconds=record_interval, excluded_areas=exclusions, vehicle_area=vehicle_area,
                          instant_human_areas=instant_areas)
+    worker.set_auto_sensitivity(auto_sensitivity, sensitivity)
     worker.thread = threading.Thread(target=run_camera_worker,
         args=(worker, stream, settings, sensitivity, exclusions, algorithm),
         kwargs={"verification_code": verification_code}, daemon=True)
@@ -494,7 +526,7 @@ def start_camera(payload, restore=False):
             raise ValueError("Camera is already running")
         if not restore:
             CAMERA_REGISTRY.put(stream.stream_id, {"stream": stream_to_json(stream), "settings": settings,
-                "sensitivity": sensitivity, "motion_algorithm": algorithm,
+                "sensitivity": sensitivity, "auto_sensitivity": auto_sensitivity, "motion_algorithm": algorithm,
                 "motion_record_interval_seconds": record_interval, "hikvision_encrypted": encrypted,
                 "hikvision_verification_code": verification_code})
         APP_STATE.add_worker(worker)
@@ -692,7 +724,10 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 }
             )
         if parsed.path == "/api/workers":
-            return self.send_json({"workers": APP_STATE.worker_summaries()})
+            return self.send_json({
+                "workers": APP_STATE.worker_summaries(),
+                "detector_queue": OBJECT_DETECTOR.queue_snapshot() if OBJECT_DETECTOR else None,
+            })
         if parsed.path == "/api/diagnostics/export":
             try:
                 data = diagnostic_bundle()
@@ -829,6 +864,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_stream_start()
         if parsed.path == "/api/stream/stop":
             return self.handle_stream_stop()
+        if parsed.path == "/api/stream/auto-sensitivity":
+            return self.handle_auto_sensitivity()
         if parsed.path == "/api/stream/recording-interval":
             return self.handle_recording_interval()
         if parsed.path == "/api/stream/instant-human-area":
@@ -911,6 +948,29 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             logging.exception("Could not persist camera selection")
             return self.send_json({"error": "Could not save camera selection."}, HTTPStatus.INTERNAL_SERVER_ERROR)
         self.send_json({"worker": {"source_id": worker.source_id, "label": worker.label}})
+
+    def handle_auto_sensitivity(self):
+        payload = self.read_json()
+        source_id = str(payload.get('source_id', '')).strip()
+        enabled = payload.get('enabled')
+        if not isinstance(enabled, bool):
+            return self.send_json({'error': 'Auto sensitivity must be on or off.'}, HTTPStatus.BAD_REQUEST)
+        try:
+            with APP_STATE.lock:
+                worker = APP_STATE.get_worker(source_id)
+                selected = CAMERA_REGISTRY.read().get(source_id)
+                if worker is None or selected is None:
+                    return self.send_json({'error': 'Camera is not running.'}, HTTPStatus.NOT_FOUND)
+                manual_level = parse_sensitivity(selected.get('sensitivity'))
+                selected['auto_sensitivity'] = enabled
+                CAMERA_REGISTRY.put(source_id, selected)
+                worker.set_auto_sensitivity(enabled, manual_level)
+            return self.send_json(worker.motion_sensitivity_status())
+        except OSError:
+            logging.exception('Could not save auto sensitivity')
+            return self.send_json({'error': 'Could not save auto sensitivity.'}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except ValueError as error:
+            return self.send_json({'error': str(error)}, HTTPStatus.BAD_REQUEST)
 
     def handle_recording_interval(self):
         payload = self.read_json()
@@ -1290,6 +1350,7 @@ INDEX_HTML = r"""<!doctype html>
       grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
       gap: 10px;
     }
+    .detector-queue progress:not([hidden]) { display: block; width: min(100%, 360px); margin: 6px 0; }
     .preview-statuses { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 8px; }
     .preview-badge { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 7px; border: 1px solid #dce4e9; border-radius: 5px; background: #f2f6f8; color: #52606d; font-size: 11px; line-height: 1.25; font-weight: 600; }
     .recording-indicator.active { border-color: #f3b9b3; background: #fff1ef; color: #b42318; }
@@ -1575,6 +1636,14 @@ INDEX_HTML = r"""<!doctype html>
         <div id="previewGrid" class="preview-grid"></div>
       </section>
 
+      <section class="detector-queue">
+        <h2>Shared detector</h2>
+        <div id="sharedDetectorStatus" class="status" role="status">Loading…</div>
+        <progress id="sharedDetectorFill" aria-label="Detector queue fill" hidden></progress>
+        <div id="sharedDetectorCounts" class="status"></div>
+        <ol id="sharedDetectorWaiting"></ol>
+      </section>
+
       <section>
         <h2>Test an image or clip</h2>
         <p class="status">Tests use default motion settings (sensitivity 5, no excluded areas). Choose where to start. Motion needs video; object and scenario tests skip motion. Scenario testing first identifies objects in the image. No WhatsApp is sent. Videos run at recording speed and may slow live detection. Test files stay on this Pi, separate from the live archive.</p>
@@ -1747,7 +1816,7 @@ INDEX_HTML = r"""<!doctype html>
       `).join("");
     }
 
-    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = []) {
+    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = [], autoSensitivity = false, sensitivityReason = null) {
       const existing = state.previews.get(sourceId);
       if (existing) {
         existing.label = label;
@@ -1758,13 +1827,15 @@ INDEX_HTML = r"""<!doctype html>
         existing.objectRecording = objectRecording;
         existing.objectStatus = objectStatus;
         existing.sensitivity = sensitivity;
+        existing.autoSensitivity = autoSensitivity;
+        existing.sensitivityReason = sensitivityReason;
         existing.vehicleArea = vehicleArea;
         existing.instantHumanAreas = instantHumanAreas;
         existing.objectProcessing = objectProcessing;
         existing.detectedObjects = detectedObjects;
         existing.motionRecordInterval = motionRecordInterval;
       } else {
-        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas });
+        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas, autoSensitivity, sensitivityReason });
       }
       renderPreviews();
     }
@@ -1793,12 +1864,13 @@ INDEX_HTML = r"""<!doctype html>
               ${preview.previewEnabled ? `<button class="secondary" data-vehicle-zone-id="${encodeURIComponent(preview.sourceId)}">Vehicle area</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Priority areas (${preview.instantHumanAreas.length})</button>` : ""}
               <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
+              <button class="secondary" data-auto-sensitivity-id="${encodeURIComponent(preview.sourceId)}" aria-pressed="${preview.autoSensitivity}">Auto sensitivity: ${preview.autoSensitivity ? "On" : "Off"}</button>
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
           </div>
           <div class="preview-statuses">
             <span class="preview-badge recording-indicator ${preview.recording ? "active" : ""}" role="status">${preview.recording ? "Motion: recording" : (preview.status && preview.status.toLowerCase().includes("paused") ? escapeHtml(preview.status) : "Motion: idle")}</span>
-            <span class="preview-badge">Sensitivity ${preview.sensitivity == null ? "starting" : `${escapeHtml(String(preview.sensitivity))}/10`}</span>
+            <span class="preview-badge" title="${escapeAttribute(preview.sensitivityReason || "")}">Sensitivity ${preview.sensitivity == null ? "starting" : `${escapeHtml(String(preview.sensitivity))}/10`}${preview.autoSensitivity ? " · Auto" : ""}</span>
             <span class="preview-badge recording-indicator ${preview.objectRecording ? "active" : ""}" role="status">${preview.objectRecording ? "Object: recording" : (preview.objectStatus === "ready" ? "Object: idle" : `Object detection: ${escapeHtml(preview.objectStatus)}`)}</span>
             <span class="preview-badge detection-indicator ${preview.detectedObjects.length ? "active" : ""}" role="status">${preview.detectedObjects.length ? `Detected: ${escapeHtml(preview.detectedObjects.join(", "))}` : (preview.objectProcessing ? "Objects: checking" : "Objects: none recent")}</span>
           </div>
@@ -2242,10 +2314,38 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
 
+    function renderDetectorQueue(queue, workers) {
+      const status = $("sharedDetectorStatus");
+      const meter = $("sharedDetectorFill");
+      const counts = $("sharedDetectorCounts");
+      const waiting = $("sharedDetectorWaiting");
+      waiting.replaceChildren();
+      meter.hidden = !queue;
+      if (!queue) {
+        status.textContent = "Object detection is off.";
+        counts.textContent = "";
+        return;
+      }
+      const labels = new Map(workers.map(worker => [worker.source_id, worker.label]));
+      const name = camera => labels.get(camera) || "Clip test";
+      status.textContent = queue.processing_camera
+        ? `Analyzing ${name(queue.processing_camera)} · ${queue.processing_seconds.toFixed(1)}s`
+        : (queue.status === "ready" ? "Detector idle" : `Detector: ${queue.status}`);
+      meter.max = queue.capacity;
+      meter.value = queue.waiting.length;
+      counts.textContent = `${queue.waiting.length}/${queue.capacity} waiting · ${queue.dropped} dropped`;
+      for (const frame of queue.waiting) {
+        const row = document.createElement("li");
+        row.textContent = `${name(frame.camera)} · waiting ${frame.seconds.toFixed(1)}s`;
+        waiting.appendChild(row);
+      }
+    }
+
     async function pollWorkers() {
       try {
         const response = await fetch("/api/workers");
         const data = await response.json();
+        renderDetectorQueue(data.detector_queue, data.workers);
         const activeIds = new Set(data.workers.map((worker) => worker.source_id));
         const cameraSelect = $("clipTestCamera");
         const selectedCamera = cameraSelect.value;
@@ -2257,7 +2357,7 @@ INDEX_HTML = r"""<!doctype html>
           cameraSelect.dataset.options = JSON.stringify(cameraOptions);
         }
         for (const worker of data.workers) {
-          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || []);
+          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || [], worker.auto_sensitivity, worker.sensitivity_reason);
         }
         for (const sourceId of Array.from(state.previews.keys())) {
           if (!activeIds.has(sourceId)) state.previews.delete(sourceId);
@@ -2423,6 +2523,14 @@ INDEX_HTML = r"""<!doctype html>
       const instantZoneId = event.target.dataset.instantZoneId;
       const vehicleZoneId = event.target.dataset.vehicleZoneId;
       const intervalId = event.target.dataset.motionIntervalId;
+      if (event.target.dataset.autoSensitivityId !== undefined) {
+        const button = event.target;
+        button.disabled = true;
+        jsonFetch("/api/stream/auto-sensitivity", {
+          source_id: decodeURIComponent(button.dataset.autoSensitivityId),
+          enabled: button.getAttribute("aria-pressed") !== "true"
+        }).then(pollWorkers).catch(error => alert(error.message)).finally(() => { button.disabled = false; });
+      }
       if (startIndex !== undefined) startStream(Number(startIndex));
       if (stopId !== undefined) stopSource(decodeURIComponent(stopId));
       if (previewId !== undefined) setPreviewEnabled(decodeURIComponent(previewId), previewEnabled === "1");

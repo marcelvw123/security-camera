@@ -24,4 +24,18 @@ To reduce false person alerts, crop-only person boxes shorter than 6% of the fra
 
 These checks add inference time and can miss real people, especially distant, partially obscured or briefly visible people. A full-frame false positive can still be verified incorrectly. A small development replay rejected the bird/pole false alert and a coat false positive while confirming two saved two-person examples. It also detected the second person later in one example, and one labelled two-person frame was missed. The sample is too small to establish reliability across cameras, night scenes or live Pi scheduling.
 
-Motion and object inference is asynchronous and bounded to the latest pending frame per camera. Samples may be dropped under load. Cropping the largest region, occlusion, camera shake, flow threshold, detector confidence and tracked-box jitter can produce misses or false positives. If a crop is not recognized, full-frame detection does not run, even if the frame contains an object. In offline tests the known partly obscured camera 801 passage was missed by this strict gate. The saved camera 701 bus clips produced no qualifying moving objects, and two camera 701 passing vehicles qualified; these few examples are not a representative accuracy study. Validate live performance, temperature and alerts before relying on the system.
+Motion and object inference is asynchronous. All cameras share one first-in, first-out queue with space for eight waiting frames. When the queue is full, new samples are dropped. The web console shows the active inference and waiting frames in order. Cropping the largest region, occlusion, camera shake, flow threshold, detector confidence and tracked-box jitter can produce misses or false positives. If a crop is not recognized, full-frame detection does not run, even if the frame contains an object. In offline tests the known partly obscured camera 801 passage was missed by this strict gate. The saved camera 701 bus clips produced no qualifying moving objects, and two camera 701 passing vehicles qualified; these few examples are not a representative accuracy study. Validate live performance, temperature and alerts before relying on the system.
+
+
+## Auto sensitivity
+
+Each running camera has an **Auto sensitivity** toggle. The current level
+remains visible on the camera card. Auto mode starts at the camera's manually
+configured level and moves within two points of it, on the 1–10 scale.
+It lowers one point after a five-minute window with frequent motion, and
+raises one point after an hour of low motion and at most one recording.
+Time without enough camera samples does not count as quiet.
+
+The toggle is saved with the running camera selection. After a service
+restart, the auto mode starts learning again from the manual level. Turning
+it off restores that level immediately. Priority area settings are unaffected.

@@ -1,6 +1,4 @@
-import threading
 import unittest
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -38,14 +36,36 @@ class MotionCropTests(unittest.TestCase):
         self.assertEqual(sum(item['label'] in ('car','bus') for item in result),1)
 
     def test_motion_crop_is_required_and_rate_limited_per_camera(self):
-        detector=SharedObjectDetector.__new__(SharedObjectDetector)
-        detector.remote_shadow=None;detector.condition=threading.Condition()
-        detector.status='ready';detector.interval=1;detector.last_submitted={}
-        detector.last_crop_submitted={};detector.generations={};detector.pending=OrderedDict()
-        frame=np.zeros((576,960,3),np.uint8)
-        detector.submit('a',frame,1,[])
-        self.assertNotIn('a',detector.pending)
-        detector.submit('a',frame,1,[(10,10,100,100)])
-        self.assertIsNotNone(detector.pending['a'][3])
-        detector.submit('b',frame,1,[(10,10,100,100)])
-        self.assertIsNotNone(detector.pending['b'][3])
+        with patch('object_detection.threading.Thread'):
+            detector = SharedObjectDetector('unused-model.pt', interval=1)
+        frame = np.zeros((576, 960, 3), np.uint8)
+        bounds = [(10, 10, 100, 100)]
+        self.assertFalse(detector.submit('a', frame, 1, []))
+        self.assertTrue(detector.submit('a', frame, 1, bounds))
+        self.assertFalse(detector.submit('a', frame, 1.5, bounds))
+        self.assertTrue(detector.submit('b', frame, 1, bounds))
+        self.assertEqual([camera for camera, _, _ in detector.pending], ['a', 'b'])
+        self.assertTrue(all(sample[3] is not None for _, _, sample in detector.pending))
+
+    def test_shared_queue_keeps_arrival_order_and_retains_waiting_frames_when_full(self):
+        with patch('object_detection.threading.Thread') as thread:
+            thread.return_value.is_alive.return_value = True
+            detector = SharedObjectDetector('unused-model.pt', interval=0)
+        detector.QUEUE_CAPACITY = 3
+        frame = np.zeros((576, 960, 3), np.uint8)
+        bounds = [(10, 10, 100, 100)]
+        with patch('object_detection.time.monotonic', side_effect=[10, 11, 12, 13]):
+            self.assertTrue(detector.submit('a', frame, 1, bounds))
+            self.assertTrue(detector.submit('a', frame, 2, bounds))
+            self.assertTrue(detector.submit('b', frame, 3, bounds))
+            self.assertFalse(detector.submit('b', frame, 4, bounds))
+            snapshot = detector.queue_snapshot()
+
+        self.assertEqual(snapshot['waiting'], [
+            {'camera': 'a', 'seconds': 3}, {'camera': 'a', 'seconds': 2}, {'camera': 'b', 'seconds': 1},
+        ])
+        self.assertEqual(snapshot['dropped'], 1)
+        self.assertTrue(detector.has_pending('a'))
+        detector.remove('a')
+        self.assertFalse(detector.has_pending('a'))
+        self.assertEqual(detector.pending.popleft()[0], 'b')
