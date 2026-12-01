@@ -87,27 +87,6 @@ class MotionWebTests(unittest.TestCase):
         worker.status = 'Motion clip saved: motion_example.mp4'
         self.assertFalse(state.worker_summaries()[0]['recording'])
 
-    def test_auto_sensitivity_is_persisted_and_disabling_restores_manual_level(self):
-        source_id = 'camera:1'
-        state = webapp.WebAppState()
-        worker = webapp.WorkerState(source_id, 'Camera 1', MagicMock(), MagicMock(), 'camera', sensitivity=5)
-        state.add_worker(worker)
-        handler = MagicMock()
-        with tempfile.TemporaryDirectory() as directory:
-            registry = webapp.CameraRegistry(Path(directory) / 'cameras.json')
-            registry.put(source_id, {'sensitivity': 5})
-            with patch.object(webapp, 'CAMERA_REGISTRY', registry), patch.object(webapp, 'APP_STATE', state):
-                handler.read_json.return_value = {'source_id': source_id, 'enabled': True}
-                webapp.SecurityCameraWebHandler.handle_auto_sensitivity(handler)
-                self.assertTrue(registry.read()[source_id]['auto_sensitivity'])
-                for second in range(301):
-                    worker.observe_motion(second, True)
-                self.assertEqual(worker.motion_sensitivity_status()['sensitivity'], 4)
-                handler.read_json.return_value = {'source_id': source_id, 'enabled': False}
-                webapp.SecurityCameraWebHandler.handle_auto_sensitivity(handler)
-                self.assertFalse(registry.read()[source_id]['auto_sensitivity'])
-                self.assertEqual(worker.motion_sensitivity_status()['sensitivity'], 5)
-
     def test_recent_detected_objects_are_per_camera_and_expire(self):
         state = webapp.WebAppState()
         first = webapp.WorkerState('camera:1', 'Camera 1', MagicMock(), MagicMock(), 'camera')

@@ -1074,9 +1074,6 @@ def run_detection(
     motion_record_interval_provider=None,
     capture_factory=None,
     instant_human_areas_provider=None,
-    motion_sensitivity_provider=None,
-    motion_sample_callback=None,
-    motion_recording_started=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1363,13 +1360,6 @@ def run_detection(
                     exclusions = exclusions_provider()
                     if difference is not None:
                         difference.exclusions = exclusions
-                if motion_sensitivity_provider is not None:
-                    level = motion_sensitivity_provider()
-                    if level != sensitivity_config.level:
-                        sensitivity_config = motion_sensitivity_config(level)
-                        if difference is not None:
-                            difference.pixel_threshold = 20 if sensitivity_config.level == 1 else 15
-                            difference.min_area = max(1, int(200 * 5 / sensitivity_config.level))
                 raw_boxes = detect_motion(frame, motion_detector, sensitivity_config, exclusions) if exclusions else detect_motion(frame, motion_detector, sensitivity_config)
                 motion_boxes = raw_boxes
                 if difference is not None:
@@ -1384,8 +1374,6 @@ def run_detection(
                         logging.exception('Frame difference failed for %s; falling back to background detection', window_title)
                         difference = None
                 motion_detected = bool(motion_boxes) and loop_now >= motion_ready_at
-                if motion_sample_callback is not None and loop_now >= motion_ready_at:
-                    motion_sample_callback(loop_now, motion_detected)
                 if replay and replay_check_callback and motion_detected:
                     replay_check_callback([{'motion_regions': [list(box) for box in motion_boxes], 'captured_at': replay_capture_at}])
                 if object_recorder is not None and loop_now >= motion_ready_at:
@@ -1522,8 +1510,6 @@ def run_detection(
                 clip_detection_start = loop_now
                 clip_start_time = time.monotonic()
                 last_motion_record_start = clip_start_time
-                if motion_recording_started is not None:
-                    motion_recording_started()
                 motion_clip_fixed_duration = record_interval > 0
                 clip_end_time = clip_start_time + CLIP_SECONDS
                 next_recording_space_check = clip_start_time + 5.0
