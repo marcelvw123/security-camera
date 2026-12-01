@@ -97,24 +97,22 @@ class SharedObjectDetector:
         self.processing_sample = None
         self.last_processed = None
         self.status = 'starting'
-        # All inference belongs to this app and follows the motion-crop gate.
+        # Inference runs locally in the shared detector.
         self.remote_shadow = None
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
     def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None):
-        from motion_crop import select_motion_crop
-        crop = select_motion_crop(motion_boxes, frame.shape[1], frame.shape[0])
-        if crop is None and not instant_areas:
+        if not motion_boxes and not instant_areas:
             return
-        return self._enqueue(camera, frame, timestamp, crop, motion_boxes, motion_pair,
+        return self._enqueue(camera, frame, timestamp, motion_boxes, motion_pair,
                              captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
-        return self._enqueue(camera, frame, timestamp, None, None, None, captured_at, 'scene', instant_areas)
+        return self._enqueue(camera, frame, timestamp, None, None, captured_at, 'scene', instant_areas)
 
-    def _enqueue(self, camera, frame, timestamp, crop, motion_boxes, motion_pair, captured_at, mode, instant_areas):
+    def _enqueue(self, camera, frame, timestamp, motion_boxes, motion_pair, captured_at, mode, instant_areas):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
@@ -122,7 +120,7 @@ class SharedObjectDetector:
                 self.dropped += 1
                 return False
             self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
+            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
                                     list(motion_boxes or []), motion_pair, captured_at, mode, instant_areas,
                                     uuid.uuid4().hex, time.monotonic())
             self.condition.notify()
@@ -141,7 +139,7 @@ class SharedObjectDetector:
                 'processing_seconds': (round(now - self.processing_started, 1)
                                        if self.processing_started is not None else None),
                 'processing_frame_id': self.processing_sample[0] if self.processing_sample else None,
-                'waiting': [{'camera': camera, 'frame_id': sample[9], 'seconds': round(now - sample[10], 1)}
+                'waiting': [{'camera': camera, 'frame_id': sample[8], 'seconds': round(now - sample[9], 1)}
                             for camera, sample in self.pending.items()],
                 'last_processed': ({'frame_id': self.last_processed[0], 'camera': self.last_processed[1],
                                     'labels': self.last_processed[3], 'failed': self.last_processed[4]}
@@ -151,13 +149,13 @@ class SharedObjectDetector:
             }
 
     def preview_frame(self, frame_id):
-        """Return the sampled frame and its motion crop in source pixels."""
+        """Return the sampled frame in source pixels."""
         with self.condition:
             if self.processing_sample and self.processing_sample[0] == frame_id:
-                return self.processing_sample[1:]
+                return self.processing_sample[1]
             if self.last_processed and self.last_processed[0] == frame_id:
-                return self.last_processed[2], self.last_processed[5]
-            return next(((sample[0], sample[3]) for sample in self.pending.values() if sample[9] == frame_id), None)
+                return self.last_processed[2]
+            return next((sample[0] for sample in self.pending.values() if sample[8] == frame_id), None)
 
     def remove(self, camera):
         if self.remote_shadow:
@@ -215,18 +213,18 @@ class SharedObjectDetector:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
                     camera, sample = self.pending.popitem(last=False)
-                    frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas, frame_id, _ = sample
+                    frame, timestamp, generation, regions, motion_pair, captured_at, mode, instant_areas, frame_id, _ = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
-                    self.processing_sample = (frame_id, frame, crop)
+                    self.processing_sample = (frame_id, frame)
                 if camera not in gates or gates[camera][0] != generation:
                     gates[camera] = (generation, MovingObjectGate())
                 try:
                     if mode == 'scene':
                         detections, crop_result = process_scene_frame(model, frame, captured_at, person_verifier)
-                    elif crop is not None:
+                    elif regions:
                         detections, crop_result = process_motion_frame(
-                            model, frame, crop, regions, motion_pair, gates[camera][1], timestamp, person_verifier)
+                            model, frame, regions, motion_pair, gates[camera][1], timestamp, person_verifier)
                     else:
                         detections, crop_result = [], {}
                     if instant_areas:
@@ -252,15 +250,16 @@ class SharedObjectDetector:
                         self.status = 'ready'
                 except Exception:
                     logging.exception('Motion-gated detection failed for %s', camera)
-                    detections, crop_result = [], {'crop_box': list(crop) if crop is not None else None, 'motion_regions': regions,
+                    detections, crop_result = [], {'motion_regions': regions,
                                                   'error': 'motion-gated inference failed'}
                 with self.condition:
                     self.processing_camera = None
                     self.processing_started = None
                     self.processing_sample = None
                     if generation == self.generations.get(camera, 0):
-                        self.last_processed = (frame_id, camera, frame, sorted({label for label, _, _ in detections}),
-                                               bool(crop_result.get('error')), crop)
+                        labels = {label for label, _, _ in detections}
+                        labels.update(item['label'] for item in crop_result.get('full_frame_detections', []))
+                        self.last_processed = (frame_id, camera, frame, sorted(labels), bool(crop_result.get('error')))
                         self.results[camera] = (timestamp, frame.shape[1], detections,
                                                 frame if detections or mode == 'scene' else None, crop_result)
         except Exception:
@@ -323,39 +322,24 @@ def process_scene_frame(model, frame, captured_at, person_verifier=None):
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
 
-def process_motion_frame(model, frame, crop, regions, motion_pair, gate, timestamp, person_verifier=None):
-    """Detect the motion crop first; run scene inference only after it qualifies."""
-    from motion_crop import detect_motion_crop, merge_scene_detections
+def process_motion_frame(model, frame, regions, motion_pair, gate, timestamp, person_verifier=None):
+    """Detect the whole frame, then match detections against motion evidence."""
     from motion_flow import motion_flow_evidence
     height, width = frame.shape[:2]
-    cropped = detect_motion_crop(model, frame, crop)
+    full = predict_full_frame(model, frame)
     flows = None
-    if motion_pair is not None and cropped:
+    if motion_pair is not None and full:
         try:
-            flows = motion_flow_evidence(*motion_pair, [item['box'] for item in cropped], width, height)
+            flows = motion_flow_evidence(*motion_pair, [item['box'] for item in full], width, height)
         except Exception:
             logging.exception('Image motion calculation failed; using tracked observations')
-    gated = gate.observe(cropped, regions, timestamp, width, height, flows)
-    comparison = {'crop_box': list(crop), 'motion_regions': regions, 'detections': cropped,
-                  'flow_evidence': flows, 'moving_gate': gated}
-    qualified = [item for item in gated if item['qualified']]
-    if not qualified:
-        comparison['combined'] = []
-        comparison['full_frame_ran'] = False
-        return [], comparison
-    full = predict_full_frame(model, frame)
-    from notification_scenarios import crop_person_supported
-    for item in gated:
-        if item['qualified'] and not crop_person_supported(item, full, height):
-            item.update(qualified=False, reason='small person not confirmed in full frame')
-    supported_crops = [item for item in cropped if crop_person_supported(item, full, height)]
-    comparison['full_frame_detections'] = full
-    comparison['combined'] = merge_scene_detections(full, supported_crops)
-    comparison['full_frame_ran'] = True
+    gated = gate.observe(full, regions, timestamp, width, height, flows)
+    comparison = {'motion_regions': regions, 'flow_evidence': flows, 'moving_gate': gated,
+                  'full_frame_detections': full, 'combined': full, 'full_frame_ran': True}
     if not any(item['qualified'] for item in gated):
         return [], comparison
-    verify_full_people(person_verifier, frame, comparison['combined'], comparison)
-    return [(item['label'], item['box'], item['confidence']) for item in comparison['combined']], comparison
+    verify_full_people(person_verifier, frame, full, comparison)
+    return [(item['label'], item['box'], item['confidence']) for item in full], comparison
 
 class RemoteVehicleShadow:
     """Send only the latest sampled frame per camera through a local SSH tunnel."""
@@ -563,7 +547,6 @@ class ObjectClipRecorder:
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
-        # No object inference or baseline scan runs without a fresh motion crop.
         configured = {tuple(area) for area in instant_areas or []}
         self.last_instant_person = {area: last for area, last in self.last_instant_person.items() if area in configured}
         if instant_areas and submit_instant:
@@ -630,10 +613,10 @@ class ObjectClipRecorder:
                 elif not event:
                     decisions.append('no person notification scenario matched')
             if crop_result and not qualified:
-                decisions.append('motion crop did not confirm a moving object')
+                decisions.append('motion checks did not confirm a moving object')
             evidence = self.save_evidence(captured, boxes) if events or (labels and (motion_active or self.writer)) else None
             for event in events:
-                logging.info('Alert event camera=%s source=motion_crop object=%s reason=%s',
+                logging.info('Alert event camera=%s source=full_frame object=%s reason=%s',
                              self.camera, event['label'], event['reason'])
             checked.append((timestamp, labels, evidence, events, decisions, 'full', associations, crop_result))
         has_alert = any(check[3] for check in checked)

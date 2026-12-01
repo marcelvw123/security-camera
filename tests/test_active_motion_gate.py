@@ -13,25 +13,34 @@ class ActiveMotionGateTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_no_full_frame_inference_without_confirmed_crop(self):
-        frame=np.zeros((100,100,3),np.uint8);model=MagicMock();gate=MagicMock()
-        gate.observe.return_value=[{'label':'bus','qualified':False}]
-        with patch('motion_crop.detect_motion_crop',return_value=[{'label':'bus','confidence':.8,'box':[10,10,30,30]}]):
-            detections,result=process_motion_frame(model,frame,(0,0,50,50),[(10,10,10,10)],None,gate,1)
-        self.assertEqual(detections,[])
-        self.assertFalse(result['full_frame_ran'])
-        model.predict.assert_not_called()
-
-    def test_full_frame_runs_after_moving_crop(self):
-        frame=np.zeros((100,100,3),np.uint8);model=MagicMock();gate=MagicMock()
-        gate.observe.return_value=[{'label':'person','box':[10,10,30,70],'qualified':True}]
-        model.names={5:'bus'}
-        model.predict.return_value=[SimpleNamespace(boxes=SimpleNamespace(xyxy=[[50,20,90,80]],conf=[.8],cls=[5]))]
-        crop=[{'label':'person','confidence':.9,'box':[10,10,30,70]}]
-        with patch('motion_crop.detect_motion_crop',return_value=crop):
-            detections,result=process_motion_frame(model,frame,(0,0,50,80),[(10,10,10,50)],None,gate,1)
+    def test_full_frame_inference_runs_before_motion_qualification(self):
+        frame = np.zeros((100, 100, 3), np.uint8)
+        model, gate = MagicMock(), MagicMock()
+        gate.observe.return_value = [{'label': 'bus', 'qualified': False}]
+        full = [{'label': 'bus', 'confidence': .8, 'box': [10, 10, 30, 30]}]
+        regions = [(60, 60, 20, 20)]
+        with patch('object_detection.predict_full_frame', return_value=full) as predict:
+            detections, result = process_motion_frame(model, frame, regions, None, gate, 1)
+        self.assertEqual(detections, [])
         self.assertTrue(result['full_frame_ran'])
-        self.assertEqual({d[0] for d in detections},{'person','bus'})
+        self.assertEqual(result['full_frame_detections'], full)
+        predict.assert_called_once_with(model, frame)
+        gate.observe.assert_called_once_with(full, regions, 1, 100, 100, None)
+
+    def test_motion_in_smaller_region_can_qualify(self):
+        from moving_object_gate import MovingObjectGate
+        frame = np.zeros((100, 100, 3), np.uint8)
+        gate = MovingObjectGate()
+        model = MagicMock()
+        regions = [(0, 0, 55, 60), (75, 75, 12, 12)]
+        person = {'label': 'person', 'confidence': .9, 'box': [76, 75, 88, 90]}
+        later = {**person, 'box': [80, 75, 92, 90]}
+        with patch('object_detection.predict_full_frame', side_effect=[[person], [later]]):
+            first, _ = process_motion_frame(model, frame, regions, None, gate, 1)
+            second, result = process_motion_frame(model, frame, regions, None, gate, 2)
+        self.assertEqual(first, [])
+        self.assertEqual(second, [('person', later['box'], .9)])
+        self.assertTrue(result['moving_gate'][0]['qualified'])
 
     def test_static_full_frame_label_cannot_start_clip_or_alert(self):
         detector=MagicMock();detector.take.return_value=(1,100,[('bus',[10,10,50,50],.8)],None,
@@ -60,15 +69,3 @@ class ActiveMotionGateTests(unittest.TestCase):
             recorder=ObjectClipRecorder(detector,'camera',directory,MagicMock(),MagicMock(),MagicMock(),0)
             recorder.observe(np.zeros((100,100,3),np.uint8),1,False)
             detector.submit.assert_not_called()
-
-    def test_small_unconfirmed_person_does_not_pass_gate(self):
-        frame=np.zeros((720,1280,3),np.uint8);model=MagicMock();gate=MagicMock()
-        bird={'label':'person','confidence':.61,'box':[540,440,548,458]}
-        pole={'label':'person','confidence':.65,'box':[588,354,608,389]}
-        gate.observe.return_value=[{**bird,'qualified':True},{**pole,'qualified':False}]
-        model.predict.return_value=[SimpleNamespace(boxes=SimpleNamespace(xyxy=[],conf=[],cls=[]))]
-        with patch('motion_crop.detect_motion_crop',return_value=[bird,pole]):
-            detections,details=process_motion_frame(model,frame,(400,300,650,500),[(540,440,8,18)],None,gate,1)
-        self.assertEqual(detections,[])
-        self.assertFalse(any(item['qualified'] for item in details['moving_gate']))
-        self.assertEqual(details['moving_gate'][0]['reason'],'small person not confirmed in full frame')

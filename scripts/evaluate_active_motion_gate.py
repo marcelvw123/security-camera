@@ -3,7 +3,6 @@ import argparse, json
 from pathlib import Path
 import cv2
 from ultralytics import YOLO
-from motion_crop import select_motion_crop
 from motion_difference import FrameDifferenceMotion
 from moving_object_gate import MovingObjectGate
 from object_detection import process_motion_frame
@@ -24,13 +23,11 @@ def main():
         for i in range(int(length*2)):
             t=i*.5;cap.set(cv2.CAP_PROP_POS_MSEC,t*1000);ok,frame=cap.read()
             if not ok:break
-            height,width=frame.shape[:2];old,oldtime=motion.previous,motion.previous_time
+            old,oldtime=motion.previous,motion.previous_time
             regions=motion.observe(frame,t)
             if t<5 or not regions:continue
-            crop=select_motion_crop(regions,width,height)
-            if crop is None:continue
             pair=(old,motion.previous,t-oldtime) if oldtime is not None else None
-            detections,details=process_motion_frame(model,frame,crop,regions,pair,gate,t)
+            detections,details=process_motion_frame(model,frame,regions,pair,gate,t)
             qualified=[d for d in details['moving_gate'] if d['qualified']]
             if qualified:
                 samples.append({'seconds':t,'moving':qualified,'scene_labels':[d[0] for d in detections]})

@@ -711,26 +711,15 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             })
         if parsed.path.startswith("/api/detector/frame/"):
             frame_id = parsed.path.rsplit("/", 1)[-1]
-            preview = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
-            if preview is None:
+            frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
+            if frame is None:
                 return self.send_error(HTTPStatus.NOT_FOUND)
-            frame, crop = preview
             import cv2
             height, width = frame.shape[:2]
             scale = min(1, 384 / max(width, height))
             if scale < 1:
                 frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
                                    interpolation=cv2.INTER_AREA)
-            elif crop is not None:
-                frame = frame.copy()
-            if crop is not None:
-                x1, y1, x2, y2 = crop
-                preview_height, preview_width = frame.shape[:2]
-                left, right = (round(x * preview_width / width) for x in (x1, x2))
-                top, bottom = (round(y * preview_height / height) for y in (y1, y2))
-                corner = (max(left, right - 1), max(top, bottom - 1))
-                cv2.rectangle(frame, (left, top), corner, (0, 0, 0), 4)
-                cv2.rectangle(frame, (left, top), corner, (0, 255, 255), 2)
             ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if not ok:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
@@ -1638,7 +1627,7 @@ INDEX_HTML = r"""<!doctype html>
         <ol id="sharedDetectorWaiting"></ol>
         <details id="sharedDetectorPreviews">
           <summary>Detector frames</summary>
-          <p class="status">Yellow outline shows the motion crop checked first.</p>
+          <p class="status">Motion-triggered detection checks the full frame.</p>
           <ul id="sharedDetectorFrames" class="detector-frames"></ul>
         </details>
       </section>
