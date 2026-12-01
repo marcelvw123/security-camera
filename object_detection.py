@@ -79,7 +79,7 @@ class VehicleDetectionGate:
 
 
 class SharedObjectDetector:
-    """At most one pending frame per camera; inference never blocks capture."""
+    """Keep the first waiting frame per camera until analysis starts."""
     QUEUE_CAPACITY = 8
 
     def __init__(self, model_path, interval=1.0):
@@ -118,16 +118,13 @@ class SharedObjectDetector:
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
-            replacing = camera in self.pending
-            if not replacing and len(self.pending) >= self.QUEUE_CAPACITY:
+            if camera in self.pending or len(self.pending) >= self.QUEUE_CAPACITY:
                 self.dropped += 1
                 return False
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
                                     list(motion_boxes or []), motion_pair, captured_at, mode, instant_areas,
                                     uuid.uuid4().hex, time.monotonic())
-            if replacing:
-                self.dropped += 1
             self.condition.notify()
             return True
 
@@ -154,12 +151,13 @@ class SharedObjectDetector:
             }
 
     def preview_frame(self, frame_id):
+        """Return the sampled frame and its motion crop in source pixels."""
         with self.condition:
             if self.processing_sample and self.processing_sample[0] == frame_id:
-                return self.processing_sample[1]
+                return self.processing_sample[1:]
             if self.last_processed and self.last_processed[0] == frame_id:
-                return self.last_processed[2]
-            return next((sample[0] for sample in self.pending.values() if sample[9] == frame_id), None)
+                return self.last_processed[2], self.last_processed[5]
+            return next(((sample[0], sample[3]) for sample in self.pending.values() if sample[9] == frame_id), None)
 
     def remove(self, camera):
         if self.remote_shadow:
@@ -220,7 +218,7 @@ class SharedObjectDetector:
                     frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas, frame_id, _ = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
-                    self.processing_sample = (frame_id, frame)
+                    self.processing_sample = (frame_id, frame, crop)
                 if camera not in gates or gates[camera][0] != generation:
                     gates[camera] = (generation, MovingObjectGate())
                 try:
@@ -262,7 +260,7 @@ class SharedObjectDetector:
                     self.processing_sample = None
                     if generation == self.generations.get(camera, 0):
                         self.last_processed = (frame_id, camera, frame, sorted({label for label, _, _ in detections}),
-                                               bool(crop_result.get('error')))
+                                               bool(crop_result.get('error')), crop)
                         self.results[camera] = (timestamp, frame.shape[1], detections,
                                                 frame if detections or mode == 'scene' else None, crop_result)
         except Exception:

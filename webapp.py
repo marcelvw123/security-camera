@@ -185,6 +185,7 @@ class WorkerState:
     sensitivity: int = 5
     motion_algorithm: str = "difference"
     motion_record_interval_seconds: int = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
+    last_motion_record_start: float | None = None
     status: str = "starting"
     object_recording: bool = False
     object_error: bool = False
@@ -200,6 +201,16 @@ class WorkerState:
     vehicle_area: list = field(default_factory=list)
     instant_human_areas: list = field(default_factory=list)
     exclusions_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def note_motion_recording(self, started_at):
+        with self.condition:
+            self.last_motion_record_start = started_at
+
+    def motion_cooldown_remaining(self):
+        with self.condition:
+            if self.last_motion_record_start is None:
+                return 0
+            return max(0, self.last_motion_record_start + self.motion_record_interval_seconds - time.monotonic())
 
     def current_exclusions(self):
         with self.exclusions_lock:
@@ -265,6 +276,7 @@ class WebAppState:
                     "sensitivity": worker.sensitivity,
                     "motion_algorithm": worker.motion_algorithm,
                     "motion_record_interval_seconds": worker.motion_record_interval_seconds,
+                    "motion_cooldown_remaining_seconds": worker.motion_cooldown_remaining(),
                     "status": worker.status,
                     "frame_age_seconds": round(max(0, time.monotonic() - worker.last_frame_at), 1),
                     "recording": worker.status.startswith("Recording clip:"),
@@ -438,6 +450,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_result_callback=worker.record_objects,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
+            motion_recording_started=worker.note_motion_recording,
             capture_factory=(lambda url: __import__("hikvision_capture").HikvisionCapture(url, verification_code)) if verification_code else None,
         )
     except Exception as exc:
@@ -698,15 +711,26 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             })
         if parsed.path.startswith("/api/detector/frame/"):
             frame_id = parsed.path.rsplit("/", 1)[-1]
-            frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
-            if frame is None:
+            preview = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
+            if preview is None:
                 return self.send_error(HTTPStatus.NOT_FOUND)
+            frame, crop = preview
             import cv2
             height, width = frame.shape[:2]
             scale = min(1, 384 / max(width, height))
             if scale < 1:
                 frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
                                    interpolation=cv2.INTER_AREA)
+            elif crop is not None:
+                frame = frame.copy()
+            if crop is not None:
+                x1, y1, x2, y2 = crop
+                preview_height, preview_width = frame.shape[:2]
+                left, right = (round(x * preview_width / width) for x in (x1, x2))
+                top, bottom = (round(y * preview_height / height) for y in (y1, y2))
+                corner = (max(left, right - 1), max(top, bottom - 1))
+                cv2.rectangle(frame, (left, top), corner, (0, 0, 0), 4)
+                cv2.rectangle(frame, (left, top), corner, (0, 255, 255), 2)
             ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if not ok:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
@@ -1358,7 +1382,7 @@ INDEX_HTML = r"""<!doctype html>
     .stream-controls .encryption-option { grid-column: 1 / -1; display:flex; align-items:center; gap:6px; margin:0; font-size:12px; }
     .stream-controls .encryption-option input { min-height:0; width:auto; }
     .stream-controls input[type="password"] { grid-column:1 / -1; min-width:0; }
-    .stream-controls input[hidden] { display:none; }
+    .stream-controls input[hidden], .preview-badge[hidden] { display:none; }
     .stream-title {
       font-weight: 650;
       font-size: 13px;
@@ -1614,6 +1638,7 @@ INDEX_HTML = r"""<!doctype html>
         <ol id="sharedDetectorWaiting"></ol>
         <details id="sharedDetectorPreviews">
           <summary>Detector frames</summary>
+          <p class="status">Yellow outline shows the motion crop checked first.</p>
           <ul id="sharedDetectorFrames" class="detector-frames"></ul>
         </details>
       </section>
@@ -1790,7 +1815,8 @@ INDEX_HTML = r"""<!doctype html>
       `).join("");
     }
 
-    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = []) {
+    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, vehicleArea = [0,0,1,1], objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = [], motionCooldownRemaining = 0) {
+      const motionCooldownUntil = performance.now() + motionCooldownRemaining * 1000;
       const existing = state.previews.get(sourceId);
       if (existing) {
         existing.label = label;
@@ -1806,8 +1832,9 @@ INDEX_HTML = r"""<!doctype html>
         existing.objectProcessing = objectProcessing;
         existing.detectedObjects = detectedObjects;
         existing.motionRecordInterval = motionRecordInterval;
+        existing.motionCooldownUntil = motionCooldownUntil;
       } else {
-        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas });
+        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, vehicleArea, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas, motionCooldownUntil });
       }
       renderPreviews();
     }
@@ -1815,6 +1842,19 @@ INDEX_HTML = r"""<!doctype html>
     function removePreview(sourceId) {
       state.previews.delete(sourceId);
       renderPreviews();
+    }
+
+    function updateMotionCooldowns() {
+      const now = performance.now();
+      for (const badge of document.querySelectorAll("[data-motion-cooldown-id]")) {
+        const preview = state.previews.get(decodeURIComponent(badge.dataset.motionCooldownId));
+        const seconds = Math.max(0, Math.ceil(((preview?.motionCooldownUntil ?? now) - now) / 1000));
+        badge.hidden = seconds === 0;
+        if (seconds) {
+          const minutes = Math.floor(seconds / 60);
+          badge.textContent = `Motion cooldown ${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+        }
+      }
     }
 
     function renderPreviews() {
@@ -1841,6 +1881,7 @@ INDEX_HTML = r"""<!doctype html>
           </div>
           <div class="preview-statuses">
             <span class="preview-badge recording-indicator ${preview.recording ? "active" : ""}" role="status">${preview.recording ? "Motion: recording" : (preview.status && preview.status.toLowerCase().includes("paused") ? escapeHtml(preview.status) : "Motion: idle")}</span>
+            <span class="preview-badge" data-motion-cooldown-id="${encodeURIComponent(preview.sourceId)}" hidden></span>
             <span class="preview-badge">Sensitivity ${preview.sensitivity == null ? "starting" : `${escapeHtml(String(preview.sensitivity))}/10`}</span>
             <span class="preview-badge recording-indicator ${preview.objectRecording ? "active" : ""}" role="status">${preview.objectRecording ? "Object: recording" : (preview.objectStatus === "ready" ? "Object: idle" : `Object detection: ${escapeHtml(preview.objectStatus)}`)}</span>
             <span class="preview-badge detection-indicator ${preview.detectedObjects.length ? "active" : ""}" role="status">${preview.detectedObjects.length ? `Detected: ${escapeHtml(preview.detectedObjects.join(", "))}` : (preview.objectProcessing ? "Objects: checking" : "Objects: none recent")}</span>
@@ -1850,6 +1891,7 @@ INDEX_HTML = r"""<!doctype html>
             : `<div class="preview-placeholder">Preview disabled<br>Detection is still running.</div>`}
         </div>
       `).join("");
+      updateMotionCooldowns();
     }
 
     function renderMediaTabs() {
@@ -2255,6 +2297,7 @@ INDEX_HTML = r"""<!doctype html>
         if (preview) preview.motionRecordInterval = data.interval_seconds;
         $('motionIntervalDialog').close();
         renderPreviews();
+        await pollWorkers();
       } catch (error) { $('motionIntervalStatus').textContent = error.message; }
       finally { $('motionIntervalSave').disabled = false; }
     });
@@ -2310,12 +2353,12 @@ INDEX_HTML = r"""<!doctype html>
       counts.textContent = `${queue.waiting.length}/${queue.capacity} waiting · ${queue.dropped} dropped`;
       waiting.replaceChildren(...queue.waiting.map(frame => {
         const row = document.createElement("li");
-        row.textContent = `${name(frame.camera)} · waiting ${frame.seconds.toFixed(1)}s`;
+        row.textContent = `${name(frame.camera)} · Locked · waiting ${frame.seconds.toFixed(1)}s`;
         return row;
       }));
       if (!previews.open) return;
       const images = new Map(Array.from(frames.querySelectorAll("img"), img => [img.dataset.frameId, img]));
-      const entries = queue.waiting.map(frame => [frame.frame_id, name(frame.camera), `Waiting · ${frame.seconds.toFixed(1)}s`]);
+      const entries = queue.waiting.map(frame => [frame.frame_id, name(frame.camera), `Locked · waiting ${frame.seconds.toFixed(1)}s`]);
       if (queue.processing_frame_id) entries.unshift([queue.processing_frame_id, name(queue.processing_camera), "Analyzing"]);
       const last = queue.last_processed;
       if (last) {
@@ -2356,7 +2399,7 @@ INDEX_HTML = r"""<!doctype html>
           cameraSelect.dataset.options = JSON.stringify(cameraOptions);
         }
         for (const worker of data.workers) {
-          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || []);
+          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.vehicle_area, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || [], worker.motion_cooldown_remaining_seconds);
         }
         for (const sourceId of Array.from(state.previews.keys())) {
           if (!activeIds.has(sourceId)) state.previews.delete(sourceId);
@@ -2540,6 +2583,7 @@ INDEX_HTML = r"""<!doctype html>
     setInterval(pollClipTest, 3000);
     setInterval(pollHealth, 10000);
     setInterval(pollWorkers, 3000);
+    setInterval(updateMotionCooldowns, 1000);
     $("sharedDetectorPreviews").addEventListener("toggle", event => {
       if (event.currentTarget.open) pollWorkers();
       else $("sharedDetectorFrames").replaceChildren();

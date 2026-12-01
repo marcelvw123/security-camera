@@ -1074,6 +1074,7 @@ def run_detection(
     motion_record_interval_provider=None,
     capture_factory=None,
     instant_human_areas_provider=None,
+    motion_recording_started=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1510,6 +1511,8 @@ def run_detection(
                 clip_detection_start = loop_now
                 clip_start_time = time.monotonic()
                 last_motion_record_start = clip_start_time
+                if motion_recording_started is not None:
+                    motion_recording_started(clip_start_time)
                 motion_clip_fixed_duration = record_interval > 0
                 clip_end_time = clip_start_time + CLIP_SECONDS
                 next_recording_space_check = clip_start_time + 5.0
