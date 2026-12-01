@@ -1,6 +1,5 @@
-import threading
+from unittest.mock import patch
 import unittest
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -37,11 +36,28 @@ class MotionCropTests(unittest.TestCase):
         self.assertEqual(sum(item['label']=='person' for item in result),2)
         self.assertEqual(sum(item['label'] in ('car','bus') for item in result),1)
 
+    def test_queue_keeps_camera_order_and_counts_skipped_frames(self):
+        with patch('object_detection.threading.Thread'):
+            detector = SharedObjectDetector('unused-model.pt', interval=0)
+        detector.QUEUE_CAPACITY = 2
+        frame = np.zeros((576, 960, 3), np.uint8)
+        bounds = [(10, 10, 100, 100)]
+        self.assertTrue(detector.submit('a', frame, 1, bounds))
+        old_frame = detector.queue_snapshot()['waiting'][0]['frame_id']
+        self.assertTrue(detector.submit('b', frame, 1, bounds))
+        frame.fill(42)
+        self.assertTrue(detector.submit('a', frame, 2, bounds))
+        self.assertFalse(detector.submit('c', frame, 2, bounds))
+
+        snapshot = detector.queue_snapshot()
+        self.assertEqual([item['camera'] for item in snapshot['waiting']], ['a', 'b'])
+        self.assertEqual(snapshot['dropped'], 2)
+        self.assertIsNone(detector.preview_frame(old_frame))
+        self.assertEqual(int(detector.preview_frame(snapshot['waiting'][0]['frame_id'])[0, 0, 0]), 42)
+
     def test_motion_crop_is_required_and_rate_limited_per_camera(self):
-        detector=SharedObjectDetector.__new__(SharedObjectDetector)
-        detector.remote_shadow=None;detector.condition=threading.Condition()
-        detector.status='ready';detector.interval=1;detector.last_submitted={}
-        detector.last_crop_submitted={};detector.generations={};detector.pending=OrderedDict()
+        with patch('object_detection.threading.Thread'):
+            detector = SharedObjectDetector('unused-model.pt', interval=1)
         frame=np.zeros((576,960,3),np.uint8)
         detector.submit('a',frame,1,[])
         self.assertNotIn('a',detector.pending)

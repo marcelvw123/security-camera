@@ -80,6 +80,8 @@ class VehicleDetectionGate:
 
 class SharedObjectDetector:
     """At most one pending frame per camera; inference never blocks capture."""
+    QUEUE_CAPACITY = 8
+
     def __init__(self, model_path, interval=1.0):
         self.model_path = Path(model_path)
         self.weak_model_path = os.getenv('WEAK_MOTION_MODEL', '').strip()
@@ -88,10 +90,12 @@ class SharedObjectDetector:
         self.pending = OrderedDict()
         self.results = {}
         self.last_submitted = {}
-        self.last_crop_submitted = {}
+        self.dropped = 0
         self.generations = {}
         self.processing_camera = None
         self.processing_started = None
+        self.processing_sample = None
+        self.last_processed = None
         self.status = 'starting'
         # All inference belongs to this app and follows the motion-crop gate.
         self.remote_shadow = None
@@ -103,28 +107,59 @@ class SharedObjectDetector:
         crop = select_motion_crop(motion_boxes, frame.shape[1], frame.shape[0])
         if crop is None and not instant_areas:
             return
-        with self.condition:
-            if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
-                return
-            self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
-                                    list(motion_boxes or []), motion_pair, captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
-            self.condition.notify()
+        return self._enqueue(camera, frame, timestamp, crop, motion_boxes, motion_pair,
+                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
+        return self._enqueue(camera, frame, timestamp, None, None, None, captured_at, 'scene', instant_areas)
+
+    def _enqueue(self, camera, frame, timestamp, crop, motion_boxes, motion_pair, captured_at, mode, instant_areas):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
+            replacing = camera in self.pending
+            if not replacing and len(self.pending) >= self.QUEUE_CAPACITY:
+                self.dropped += 1
+                return False
             self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
-                                    None, [], None, captured_at, 'scene', instant_areas)
+            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0), crop,
+                                    list(motion_boxes or []), motion_pair, captured_at, mode, instant_areas,
+                                    uuid.uuid4().hex, time.monotonic())
+            if replacing:
+                self.dropped += 1
             self.condition.notify()
             return True
 
     def take(self, camera):
         with self.condition:
             return self.results.pop(camera, None)
+
+    def queue_snapshot(self):
+        with self.condition:
+            now = time.monotonic()
+            return {
+                'status': self.health(),
+                'processing_camera': self.processing_camera,
+                'processing_seconds': (round(now - self.processing_started, 1)
+                                       if self.processing_started is not None else None),
+                'processing_frame_id': self.processing_sample[0] if self.processing_sample else None,
+                'waiting': [{'camera': camera, 'frame_id': sample[9], 'seconds': round(now - sample[10], 1)}
+                            for camera, sample in self.pending.items()],
+                'last_processed': ({'frame_id': self.last_processed[0], 'camera': self.last_processed[1],
+                                    'labels': self.last_processed[3], 'failed': self.last_processed[4]}
+                                   if self.last_processed else None),
+                'capacity': self.QUEUE_CAPACITY,
+                'dropped': self.dropped,
+            }
+
+    def preview_frame(self, frame_id):
+        with self.condition:
+            if self.processing_sample and self.processing_sample[0] == frame_id:
+                return self.processing_sample[1]
+            if self.last_processed and self.last_processed[0] == frame_id:
+                return self.last_processed[2]
+            return next((sample[0] for sample in self.pending.values() if sample[9] == frame_id), None)
 
     def remove(self, camera):
         if self.remote_shadow:
@@ -133,7 +168,8 @@ class SharedObjectDetector:
             self.pending.pop(camera, None)
             self.results.pop(camera, None)
             self.last_submitted.pop(camera, None)
-            self.last_crop_submitted.pop(camera, None)
+            if self.last_processed and self.last_processed[1] == camera:
+                self.last_processed = None
             self.generations[camera] = self.generations.get(camera, 0) + 1
 
     def take_remote(self, camera):
@@ -180,9 +216,11 @@ class SharedObjectDetector:
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
-                    camera, (frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas) = self.pending.popitem(last=False)
+                    camera, sample = self.pending.popitem(last=False)
+                    frame, timestamp, generation, crop, regions, motion_pair, captured_at, mode, instant_areas, frame_id, _ = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
+                    self.processing_sample = (frame_id, frame)
                 if camera not in gates or gates[camera][0] != generation:
                     gates[camera] = (generation, MovingObjectGate())
                 try:
@@ -221,7 +259,10 @@ class SharedObjectDetector:
                 with self.condition:
                     self.processing_camera = None
                     self.processing_started = None
+                    self.processing_sample = None
                     if generation == self.generations.get(camera, 0):
+                        self.last_processed = (frame_id, camera, frame, sorted({label for label, _, _ in detections}),
+                                               bool(crop_result.get('error')))
                         self.results[camera] = (timestamp, frame.shape[1], detections,
                                                 frame if detections or mode == 'scene' else None, crop_result)
         except Exception:
@@ -230,6 +271,7 @@ class SharedObjectDetector:
                 self.status = 'error'
                 self.processing_camera = None
                 self.processing_started = None
+                self.processing_sample = None
                 self.pending.clear()
 
 
