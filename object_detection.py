@@ -275,7 +275,7 @@ class SharedObjectDetector:
 
 def predict_full_frame(model, frame):
     scene = model.predict(frame, classes=[0, 2, 3, 5, 7], conf=.35,
-                          imgsz=640, device='cpu', verbose=False)[0]
+                          imgsz=960, device='cpu', verbose=False)[0]
     return [{'label': model.names[int(cls)], 'box': [float(v) for v in box], 'confidence': float(conf)}
             for box, conf, cls in zip(scene.boxes.xyxy, scene.boxes.conf, scene.boxes.cls)]
 
