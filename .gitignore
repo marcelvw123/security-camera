@@ -52,3 +52,5 @@ vehicle_detection_areas.json
 .vehicle_areas_*
 
 instant_human_areas.json
+
+/tests/fixtures/replay_media/

@@ -161,6 +161,12 @@ MEDIA_FOLDERS = {
         "extensions": VIDEO_EXTENSIONS,
         "type": "video",
     },
+    "analyzed_frames": {
+        "label": "Analyzed frames",
+        "path": Path.home() / "SecurityCamera" / "analyzed_frames",
+        "extensions": {".png"},
+        "type": "image",
+    },
     "detection_frames": {
         "label": "Detection images",
         "path": OBJECT_OUTPUT_DIR / 'detection_frames',
@@ -573,7 +579,8 @@ def list_saved_media(folder_key, limit=80):
         return []
 
     items = []
-    for path in folder_path.iterdir():
+    paths = folder_path.glob("frame_*.png") if folder_key == "analyzed_frames" else folder_path.iterdir()
+    for path in paths:
         if not path.is_file() or path.suffix.lower() not in folder["extensions"]:
             continue
 
@@ -591,9 +598,16 @@ def list_saved_media(folder_key, limit=80):
         for name in (metadata or {}).get('evidence', []):
             if isinstance(name, str) and Path(name).name == name and (OBJECT_OUTPUT_DIR / 'detection_frames' / name).is_file():
                 evidence.append({'name': name, 'url': f'/media/detection_frames/{name}'})
+        frame_result = None
+        if folder_key == "analyzed_frames":
+            try:
+                frame_result = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
         items.append(
             {
                 "name": path.name,
+                "frame_result": frame_result,
                 "detection_title": title_for_metadata(metadata) if folder_key == 'clips' else None,
                 "delivery_status": delivery_status,
                 "alert_reasons": sorted({str(event.get('reason')) for event in (metadata or {}).get('alert_events', []) if isinstance(event, dict) and event.get('reason')}),
@@ -613,6 +627,8 @@ def list_saved_media(folder_key, limit=80):
 
 
 def list_archived_media(folder_key, offset=0):
+    if folder_key == "analyzed_frames":
+        return []
     kind = {"clips": "motion", "object_clips": "object", "detection_frames": "image"}[folder_key]
     result = list_archive(kind, offset)
     if result is None:
@@ -678,6 +694,8 @@ def media_path_for_name(folder_key, filename):
         return None
 
     filename = Path(filename).name
+    if folder_key == "analyzed_frames" and not filename.startswith("frame_"):
+        return None
     media_path = (folder["path"] / filename).resolve()
     media_root = folder["path"].resolve()
     if media_root not in media_path.parents or not media_path.is_file():
@@ -711,26 +729,15 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             })
         if parsed.path.startswith("/api/detector/frame/"):
             frame_id = parsed.path.rsplit("/", 1)[-1]
-            preview = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
-            if preview is None:
+            frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
+            if frame is None:
                 return self.send_error(HTTPStatus.NOT_FOUND)
-            frame, crop = preview
             import cv2
             height, width = frame.shape[:2]
             scale = min(1, 384 / max(width, height))
             if scale < 1:
                 frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
                                    interpolation=cv2.INTER_AREA)
-            elif crop is not None:
-                frame = frame.copy()
-            if crop is not None:
-                x1, y1, x2, y2 = crop
-                preview_height, preview_width = frame.shape[:2]
-                left, right = (round(x * preview_width / width) for x in (x1, x2))
-                top, bottom = (round(y * preview_height / height) for y in (y1, y2))
-                corner = (max(left, right - 1), max(top, bottom - 1))
-                cv2.rectangle(frame, (left, top), corner, (0, 0, 0), 4)
-                cv2.rectangle(frame, (left, top), corner, (0, 255, 255), 2)
             ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if not ok:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
@@ -797,7 +804,14 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.send_json({"error": "Invalid archive page"}, HTTPStatus.BAD_REQUEST)
             archived = list_archived_media(folder_key, page * 100) if ARCHIVE_ENABLED else []
-            local_items = list_saved_media(folder_key) if page == 0 else []
+            if folder_key == "analyzed_frames":
+                frames = list_saved_media(folder_key, limit=500)
+                start = page * 25
+                local_items = frames[start:start + 25]
+                has_more = start + 25 < len(frames)
+            else:
+                local_items = list_saved_media(folder_key) if page == 0 else []
+                has_more = bool(archived and len(archived) == 100)
             archived_names = {item['name'] for item in (archived or [])}
             combined = [item for item in local_items if item['name'] not in archived_names] + (archived or [])
             combined.sort(key=lambda item: item.get("modified", ""), reverse=True)
@@ -806,7 +820,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                     "folder": folder_key,
                     "label": folder["label"],
                     "archive_unavailable": ARCHIVE_ENABLED and archived is None,
-                    "page": page, "has_more": bool(archived and len(archived) == 100),
+                    "page": page, "has_more": has_more,
                     "items": combined,
                     "folders": [
                         {"key": key, "label": config["label"], "type": config["type"]}
@@ -863,17 +877,33 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == '/api/clip-test':
             return self.handle_clip_test(parsed)
-        if parsed.path == "/api/archive/review":
-            import uuid
+        if parsed.path == "/api/analyzed-frame/replay":
+            from replay_frame_transfer import FRAME_NAME, transfer_frame
+            from urllib.error import HTTPError
             payload = self.read_json()
+            if not isinstance(payload, dict):
+                return self.send_json({"error": "Invalid replay request"}, HTTPStatus.BAD_REQUEST)
+            name = payload.get("filename")
+            recorded_at = payload.get("recorded_at")
+            if (not isinstance(name, str) or not FRAME_NAME.fullmatch(name)
+                    or not isinstance(recorded_at, str)):
+                return self.send_json({"error": "Invalid frame or recording time"}, HTTPStatus.BAD_REQUEST)
+            path = media_path_for_name("analyzed_frames", name)
+            if path is None:
+                return self.send_json({"error": "The frame has rotated out of the local archive"}, HTTPStatus.NOT_FOUND)
             try:
-                media_id = str(uuid.UUID(payload.get("media_id", "")))
-            except (ValueError, AttributeError):
-                return self.send_json({"error": "Invalid media ID"}, HTTPStatus.BAD_REQUEST)
-            result = archive_request(f"/archive/{media_id}/review", {"review": payload.get("review"), "note": payload.get("note")})
-            if result is None:
-                return self.send_json({"error": "Could not save review"}, HTTPStatus.SERVICE_UNAVAILABLE)
-            return self.send_json(result)
+                status = transfer_frame(path, recorded_at)
+            except ValueError as error:
+                return self.send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            except FileNotFoundError:
+                return self.send_json({"error": "The frame is no longer available"}, HTTPStatus.NOT_FOUND)
+            except HTTPError as error:
+                reason = ("The cloud API rejected the device credentials" if error.code == 403
+                          else f"The cloud API could not save the case (HTTP {error.code}).")
+                return self.send_json({"error": reason}, HTTPStatus.BAD_GATEWAY)
+            except OSError:
+                return self.send_json({"error": "Could not reach the cloud replay API"}, HTTPStatus.BAD_GATEWAY)
+            return self.send_json({"status": status})
         if parsed.path == "/api/scan":
             return self.handle_scan()
         if parsed.path == "/api/stream/start":
@@ -894,7 +924,9 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
 
     def handle_clip_test(self, parsed):
         import shutil
+        from replay_url import download_replay_url, replay_url_suffix, validate_downloaded_media
         params = parse_qs(parsed.query)
+        from_url = params.get('source') == ['url']
         source_id = params.get('camera', [''])[0]
         if source_id:
             worker = APP_STATE.get_worker(source_id)
@@ -910,14 +942,24 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.send_json({'error': 'Object detection is not ready.'}, HTTPStatus.SERVICE_UNAVAILABLE)
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length <= 0 or length > 250 * 1024 * 1024:
+            url = None
+            if from_url:
+                if not 0 < length <= 8192:
+                    raise ValueError('Enter a direct HTTPS link to a supported image or video.')
+                self.connection.settimeout(30)
+                url = self.rfile.read(length).decode('utf-8').strip()
+                suffix = replay_url_suffix(url)
+            else:
+                suffix = Path(params.get('filename', [''])[0]).suffix.lower()
+            media_limit = (25 if suffix in IMAGE_EXTENSIONS else 250) * 1024 * 1024
+            if not from_url and not 0 < length <= media_limit:
+                if suffix in IMAGE_EXTENSIONS:
+                    raise ValueError('Choose an image no larger than 25 MB.')
                 raise ValueError('Choose a video no larger than 250 MB.')
-            suffix = Path(params.get('filename', [''])[0]).suffix.lower()
-            if suffix in IMAGE_EXTENSIONS and length > 25 * 1024 * 1024:
-                raise ValueError('Choose an image no larger than 25 MB.')
             stage = params.get('stage', ['motion'])[0]
             CLIP_REPLAY.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if shutil.disk_usage(CLIP_REPLAY.root).free < length + 2048 * 1024 * 1024:
+            available = shutil.disk_usage(CLIP_REPLAY.root).free - 2048 * 1024 * 1024
+            if available < (1 if from_url else length):
                 raise ValueError('Not enough free disk space for this test.')
             path, recorded_at = CLIP_REPLAY.reserve(worker, params.get('recorded_at', [''])[0], suffix, stage)
         except (ValueError, OSError) as exc:
@@ -927,16 +969,25 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             self.connection.settimeout(30)
             with path.open('xb') as output:
                 os.chmod(path, 0o600)
-                while remaining:
+                if from_url:
+                    download_replay_url(url, output, min(media_limit, available))
+                while not from_url and remaining:
                     chunk = self.rfile.read(min(1024 * 1024, remaining))
                     if not chunk:
                         raise OSError('Upload ended early')
                     output.write(chunk)
                     remaining -= len(chunk)
+            if from_url:
+                validate_downloaded_media(path)
             CLIP_REPLAY.start(path, recorded_at, worker, OBJECT_DETECTOR, worker.motion_algorithm)
             return self.send_json({'job': CLIP_REPLAY.snapshot()}, HTTPStatus.ACCEPTED)
         except (OSError, ValueError) as exc:
             path.unlink(missing_ok=True)
+            if from_url:
+                message = 'Download failed. Check that the HTTPS link opens the media directly and is still valid.'
+                CLIP_REPLAY.fail(message)
+                logging.warning('Clip test download failed (%s)', type(exc).__name__)
+                return self.send_json({'error': message}, HTTPStatus.BAD_REQUEST)
             CLIP_REPLAY.fail('Upload failed. Please try again.')
             logging.warning('Clip test upload failed (%s)', type(exc).__name__)
             return self.send_json({'error': 'Upload failed.'}, HTTPStatus.BAD_REQUEST)
@@ -1478,6 +1529,12 @@ INDEX_HTML = r"""<!doctype html>
       padding: 9px;
       background: #fbfcfd;
     }
+    .frame-thumbnail { position: relative; display: block; }
+    .frame-result {
+      position: absolute; left: 6px; bottom: 6px; max-width: calc(100% - 12px);
+      background: #16232a; color: #fff; border-radius: 4px;
+      padding: 4px 7px; font-size: .78rem; overflow-wrap: anywhere;
+    }
     .clip-title {
       font-weight: 650;
       font-size: 13px;
@@ -1638,7 +1695,7 @@ INDEX_HTML = r"""<!doctype html>
         <ol id="sharedDetectorWaiting"></ol>
         <details id="sharedDetectorPreviews">
           <summary>Detector frames</summary>
-          <p class="status">Yellow outline shows the motion crop checked first.</p>
+          <p class="status">Motion-triggered detection checks the full frame.</p>
           <ul id="sharedDetectorFrames" class="detector-frames"></ul>
         </details>
       </section>
@@ -1654,6 +1711,8 @@ INDEX_HTML = r"""<!doctype html>
         <input id="clipTestTime" type="datetime-local" step="1">
         <label for="clipTestFile">Video (up to 250 MB) or JPG/PNG image (up to 25 MB)</label>
         <input id="clipTestFile" type="file" accept=".mp4,.mov,.avi,.mkv,.m4v,.jpg,.jpeg,.png,video/*,image/jpeg,image/png">
+        <label for="clipTestUrl">Or paste a direct HTTPS media URL</label>
+        <input id="clipTestUrl" type="url" placeholder="https://…" maxlength="8192" autocomplete="off" spellcheck="false">
         <div class="actions"><button id="clipTestStart" type="button">Run test</button></div>
         <div id="clipTestStatus" class="status" role="status">No test running.</div>
         <div id="clipTestResults"></div>
@@ -1665,6 +1724,18 @@ INDEX_HTML = r"""<!doctype html>
           <button id="refreshClipsButton" class="secondary">Refresh</button>
         </div>
         <div id="mediaTabs" class="media-tabs"></div>
+        <dialog id="frameReplayDialog">
+          <form id="frameReplayForm">
+            <h2>Save to replay manifest</h2>
+            <p id="frameReplayName"></p>
+            <label>Recording time (South Africa)
+              <input id="frameReplayTime" type="datetime-local" step="1" required>
+            </label>
+            <p id="frameReplayStatus" role="status"></p>
+            <button type="button" id="frameReplayClose">Close</button>
+            <button type="submit" id="frameReplaySave">Save</button>
+          </form>
+        </dialog>
         <div id="clipList" class="clip-list"></div>
         <div id="mediaMore" class="media-more" hidden><button id="loadMoreMedia" class="secondary" type="button">Show more</button></div>
       </section>
@@ -1906,10 +1977,11 @@ INDEX_HTML = r"""<!doctype html>
       const checks = Array.isArray(comparisons) ? comparisons : [];
       if (!checks.length) return '';
       const errors = checks.filter(c => c.error).length;
-      const passed = checks.filter(c => (c.moving_gate || []).some(d => d.qualified));
-      const labels = [...new Set(passed.flatMap(c => (c.moving_gate || [])
-        .filter(d => d.qualified).map(d => d.label).filter(Boolean)))];
-      const result = passed.length ? `${passed.length} passed${labels.length ? ` (${labels.join(', ')})` : ''}` : 'none passed';
+      const detected = checks.map(c => c.moving_gate
+        ? c.moving_gate.filter(d => d.qualified)
+        : (c.full_frame_detections || [])).filter(items => items.length);
+      const labels = [...new Set(detected.flat().map(d => d.label))];
+      const result = detected.length ? `${detected.length} with detections (${labels.join(', ')})` : 'no detections';
       return `${checks.length} recent ${checks.length === 1 ? 'check' : 'checks'} · ${result}${errors ? ` · ${errors} ${errors === 1 ? 'error' : 'errors'}` : ''}`;
     }
 
@@ -1929,13 +2001,11 @@ INDEX_HTML = r"""<!doctype html>
           ${(item.alert_reasons || []).length ? `<div class="clip-meta">Alert eligible: ${escapeHtml(item.alert_reasons.join('; '))}</div>` : ''}
           ${(item.alert_decisions || []).length ? `<div class="clip-meta">Detection checks: ${escapeHtml(item.alert_decisions.join('; '))}</div>` : ''}
           ${(item.motion_associations || []).length ? `<div class="clip-meta">Motion association (test only): ${escapeHtml([...new Set(item.motion_associations.map(a => `${a.label}: ${a.status}`))].join('; '))}</div>` : ''}
-          ${(item.crop_comparisons || []).length ? `<div class="clip-meta">Motion gate: ${escapeHtml(motionGateSummary(item.crop_comparisons))}</div>` : ''}
+          ${(item.crop_comparisons || []).length ? `<div class="clip-meta">Object checks: ${escapeHtml(motionGateSummary(item.crop_comparisons))}</div>` : ''}
           ${mediaPreviewHtml(item)}
-          ${item.archive_id ? `<div class="clip-meta">Cloud archive${item.review ? ` · Review: ${escapeHtml(item.review)}` : ''}</div>
-          <div class="clip-actions"><button data-review-id="${escapeAttribute(item.archive_id)}" data-review="correct">Correct</button>
-          <button data-review-id="${escapeAttribute(item.archive_id)}" data-review="false_alarm">False alarm</button>
-          <button data-review-id="${escapeAttribute(item.archive_id)}" data-review="missed">Missed</button></div>` : ''}
+          ${item.archive_id ? `<div class="clip-meta">Cloud archive</div>` : ''}
           <div class="clip-actions">
+            ${item.url.startsWith('/media/analyzed_frames/') ? `<button data-replay-frame="${escapeAttribute(item.name)}">Save to replay manifest</button>` : ''}
             <a href="${escapeAttribute(item.url)}" download>Download</a>
             <a href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open</a>
           </div>
@@ -1946,7 +2016,17 @@ INDEX_HTML = r"""<!doctype html>
 
     function mediaPreviewHtml(item) {
       if (item.type === "image") {
-        return `<a href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer"><img src="${escapeAttribute(item.url)}" loading="lazy" alt=""></a>`;
+        const isAnalyzed = item.url.startsWith("/media/analyzed_frames/");
+        const result = item.frame_result;
+        const counts = new Map();
+        for (const detection of result?.detections || []) {
+          counts.set(detection.label, (counts.get(detection.label) || 0) + 1);
+        }
+        const labels = [...counts].map(([label, count]) => count > 1 ? `${label} ×${count}` : label);
+        const summary = !result ? "Result unavailable" : result.failed ? "Inference failed"
+          : labels.join(", ") || "No objects detected";
+        return `<a class="frame-thumbnail" href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer"><img src="${escapeAttribute(item.url)}" loading="lazy" alt="">
+          ${isAnalyzed ? `<span class="frame-result">${escapeHtml(summary)}</span>` : ""}</a>`;
       }
       return `<a class="video-placeholder" href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open Video</a>`;
     }
@@ -2435,24 +2515,36 @@ INDEX_HTML = r"""<!doctype html>
         if (response.ok) renderClipTest((await response.json()).job);
       } catch (_error) { /* Keep the last status visible. */ }
     }
-    $('clipTestFile').addEventListener('change', () => {
-      const file = $('clipTestFile').files[0];
-      const isImage = Boolean(file && /\.(jpe?g|png)$/i.test(file.name));
+    function updateClipTestStage() {
+      const url = $('clipTestUrl').value.trim();
+      const filename = url ? url.split(/[?#]/, 1)[0] : $('clipTestFile').files[0]?.name || '';
+      const isImage = /\.(jpe?g|png)$/i.test(filename);
       const motion = $('clipTestStage').querySelector('option[value="motion"]');
       motion.disabled = isImage;
       if (isImage && $('clipTestStage').value === 'motion') $('clipTestStage').value = 'object';
+    }
+    $('clipTestFile').addEventListener('change', () => {
+      if ($('clipTestFile').files.length) $('clipTestUrl').value = '';
+      updateClipTestStage();
+    });
+    $('clipTestUrl').addEventListener('input', () => {
+      if ($('clipTestUrl').value.trim()) $('clipTestFile').value = '';
+      updateClipTestStage();
     });
     $('clipTestStart').addEventListener('click', async () => {
       const file = $('clipTestFile').files[0], recorded = $('clipTestTime').value;
-      if (!file || !recorded) { $('clipTestStatus').textContent = 'Choose a recording time and file.'; return; }
-      const isImage = /\.(jpe?g|png)$/i.test(file.name);
-      if (file.size > (isImage ? 25 : 250) * 1024 * 1024) { $('clipTestStatus').textContent = isImage ? 'The image must be 25 MB or smaller.' : 'The video must be 250 MB or smaller.'; return; }
+      const url = $('clipTestUrl').value.trim();
+      if ((!file && !url) || !recorded) { $('clipTestStatus').textContent = 'Enter a recording time and choose a file or URL.'; return; }
+      const isImage = Boolean(file && /\.(jpe?g|png)$/i.test(file.name));
+      if (file && file.size > (isImage ? 25 : 250) * 1024 * 1024) { $('clipTestStatus').textContent = isImage ? 'The image must be 25 MB or smaller.' : 'The video must be 250 MB or smaller.'; return; }
       $('clipTestStart').disabled = true;
-      $('clipTestStatus').textContent = 'Uploading clip…';
+      $('clipTestStatus').textContent = url ? 'Downloading linked media…' : 'Uploading clip…';
       try {
-        const query = new URLSearchParams({recorded_at:recorded, filename:file.name, stage:$('clipTestStage').value});
+        const query = new URLSearchParams({recorded_at:recorded, stage:$('clipTestStage').value});
+        if (url) query.set('source', 'url');
+        else query.set('filename', file.name);
         if ($('clipTestCamera').value) query.set('camera', $('clipTestCamera').value);
-        const response = await fetch(`/api/clip-test?${query}`, {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:file});
+        const response = await fetch(`/api/clip-test?${query}`, {method:'POST', headers:{'Content-Type':url ? 'text/plain' : 'application/octet-stream'}, body:url || file});
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Clip upload failed.');
         renderClipTest(data.job);
@@ -2521,14 +2613,40 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
 
-    $("clipList").addEventListener("click", async (event) => {
-      const button = event.target.closest('[data-review-id]');
-      if (!button) return;
-      button.disabled = true;
+    let selectedReplayFrame = null;
+    $("frameReplayClose").addEventListener("click", () => $("frameReplayDialog").close());
+    $("frameReplayForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const save = $("frameReplaySave");
+      save.disabled = true;
+      $("frameReplayStatus").textContent = "Saving to the shared replay suite…";
       try {
-        await jsonFetch('/api/archive/review', {media_id:button.dataset.reviewId, review:button.dataset.review, note:''});
-        await loadMedia(state.activeMediaFolder);
-      } catch (error) { alert(error.message); button.disabled = false; }
+        const result = await jsonFetch("/api/analyzed-frame/replay", {
+          filename: selectedReplayFrame, recorded_at: $("frameReplayTime").value,
+        });
+        $("frameReplayStatus").textContent = result.status === "already_saved"
+          ? "This frame is already in the shared replay suite."
+          : "Saved to the shared replay suite.";
+      } catch (error) {
+        $("frameReplayStatus").textContent = error.message;
+        save.disabled = false;
+      }
+    });
+    $("clipList").addEventListener("click", async (event) => {
+      const frame = event.target.closest("[data-replay-frame]");
+      if (frame) {
+        selectedReplayFrame = frame.dataset.replayFrame;
+        $("frameReplayForm").reset();
+        $("frameReplayName").textContent = selectedReplayFrame;
+        $("frameReplayStatus").textContent = "";
+        $("frameReplaySave").disabled = false;
+        const epoch = Number(selectedReplayFrame.split("_")[1]) / 1e6;
+        if (Number.isFinite(epoch)) {
+          $("frameReplayTime").value = new Date(epoch + 2 * 3600000).toISOString().slice(0, 19);
+        }
+        $("frameReplayDialog").showModal();
+        return;
+      }
     });
     $('loadMoreMedia').addEventListener('click', () => { if (state.mediaHasMore) loadMedia(state.activeMediaFolder, state.mediaPage + 1); });
     $("connectionOpen").addEventListener("click", () => { $("connectionMessage").textContent = ""; $("connectionDialog").showModal(); });

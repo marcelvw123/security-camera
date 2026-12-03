@@ -76,19 +76,17 @@ class NotificationScenarioTests(unittest.TestCase):
             self.assertEqual(checks[0][3],[])
             recorder.stop()
 
-    def test_unavailable_group_verifier_suppresses_group_alert(self):
+    def test_group_alert_uses_primary_scan(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         people=[person([5,5,20,50]),person([25,5,40,50])]
         detector.take.return_value=(1,100,[('person',p['box'],p['confidence']) for p in people],frame,
           {'moving_gate':[{'label':'person','qualified':True}], 'full_frame_ran':True,
-           'captured_at':'2026-11-20T12:00:00+02:00', 'full_frame_detections':people,
-           'person_verification_error':'person verifier unavailable'})
+           'captured_at':'2026-11-20T12:00:00+02:00', 'full_frame_detections':people})
         with tempfile.TemporaryDirectory() as folder, patch('shutil.disk_usage',return_value=SimpleNamespace(free=1000)), patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path=Path(folder)/'object.mp4'
             recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0)
             checks=recorder.observe(frame,1,True,[(5,5,15,45)])
-            self.assertEqual(checks[0][3],[])
-            self.assertIn('person verification unavailable; group alert suppressed',checks[0][4])
+            self.assertEqual([event['scenario'] for event in checks[0][3]], ['two_or_more_people'])
             recorder.stop()
 
     def test_missing_or_naive_time_does_not_trigger(self):
@@ -99,8 +97,7 @@ class NotificationScenarioTests(unittest.TestCase):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         detector.take.return_value=(1,100,[('person',[5,5,20,50],.9),('person',[25,5,40,50],.8),('car',[45,10,90,50],.9)],frame,
           {'moving_gate':[{'label':'car','qualified':True}], 'full_frame_ran':True, 'captured_at':'2026-11-20T12:00:00+02:00',
-           'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])],
-           'verified_full_people':[person([5,5,20,50]),person([25,5,40,50])]})
+           'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])]})
         with tempfile.TemporaryDirectory() as folder, patch('shutil.disk_usage',return_value=SimpleNamespace(free=1000)), patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path=Path(folder)/'object.mp4'
             recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0)
@@ -124,8 +121,7 @@ class NotificationScenarioTests(unittest.TestCase):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         crop={'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}], 'full_frame_ran':True,
               'captured_at':'2026-11-20T22:00:00+02:00'}
-        second_crop={**crop,'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])],
-                     'verified_full_people':[person([5,5,20,50]),person([25,5,40,50])]}
+        second_crop={**crop,'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])]}
         detector.take.side_effect=[(1,100,[('person',[5,5,20,50],.9)],frame,crop),
                                    (2,100,[('person',[5,5,20,50],.9),('person',[25,5,40,50],.8)],frame,second_crop)]
         with tempfile.TemporaryDirectory() as folder, patch('shutil.disk_usage',return_value=SimpleNamespace(free=1000)), patch('motion_preroll.AsyncPreRollWriter') as writer:
@@ -154,8 +150,7 @@ class NotificationScenarioTests(unittest.TestCase):
                 detector=MagicMock()
                 detector.take.return_value=(1,100,detections,frame,{'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}],
                                               'full_frame_ran':True,'captured_at':time,
-                                              'full_frame_detections':[person(d[1]) for d in detections],
-                                              'verified_full_people':[person(d[1]) for d in detections]})
+                                              'full_frame_detections':[person(d[1]) for d in detections]})
                 recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0,
                                             alert_camera='Front camera')
                 recorder.observe(frame,1,True,[(5,5,15,45)])

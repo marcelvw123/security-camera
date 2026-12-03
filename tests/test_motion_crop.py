@@ -52,9 +52,8 @@ class MotionCropTests(unittest.TestCase):
         self.assertEqual([item['camera'] for item in snapshot['waiting']], ['a', 'b'])
         self.assertEqual(snapshot['dropped'], 2)
         self.assertEqual(snapshot['waiting'][0]['frame_id'], old_frame)
-        preview, crop = detector.preview_frame(old_frame)
+        preview = detector.preview_frame(old_frame)
         self.assertEqual(int(preview[0, 0, 0]), 0)
-        self.assertEqual(crop, select_motion_crop(bounds, 960, 576))
         camera, _ = detector.pending.popitem(last=False)
         self.assertEqual(camera, 'a')
         detector.processing_camera = camera
@@ -65,13 +64,13 @@ class MotionCropTests(unittest.TestCase):
         self.assertFalse(detector.has_pending('a'))
         self.assertTrue(detector.has_pending('b'))
 
-    def test_motion_crop_is_required_and_rate_limited_per_camera(self):
+    def test_motion_submission_accepts_regions_too_large_to_crop(self):
         with patch('object_detection.threading.Thread'):
             detector = SharedObjectDetector('unused-model.pt', interval=1)
         frame=np.zeros((576,960,3),np.uint8)
         detector.submit('a',frame,1,[])
         self.assertFalse(detector.has_pending('a'))
-        detector.submit('a',frame,1,[(10,10,100,100)])
-        self.assertIsNotNone(detector.pending['a'][3])
-        detector.submit('b',frame,1,[(10,10,100,100)])
-        self.assertIsNotNone(detector.pending['b'][3])
+        regions = [(0, 0, 960, 576)]
+        self.assertTrue(detector.submit('a', frame, 1, regions))
+        self.assertTrue(detector.submit('b', frame, 1, regions))
+        self.assertEqual(detector.pending['a'][3], regions)

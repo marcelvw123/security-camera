@@ -36,15 +36,12 @@ def detect_motion_crop(model, frame, crop, classes=(0, 2, 3, 5, 7)):
     return detections
 
 
-def detect_instant_people(model, frame, area):
+def people_in_area(detections, frame_shape, area):
     """Look for people whose boxes substantially intersect the configured zone."""
-    height, width = frame.shape[:2]
+    height, width = frame_shape[:2]
     x, y, w, h = (area[0]*width, area[1]*height, area[2]*width, area[3]*height)
-    crop = select_motion_crop([(x, y, w, h)], width, height, max_area=1)
-    if not crop:
-        return []
     people = []
-    for person in detect_motion_crop(model, frame, crop, classes=(0,)):
+    for person in detections:
         x1, y1, x2, y2 = person['box']
         overlap = max(0, min(x+w, x2)-max(x, x1)) * max(0, min(y+h, y2)-max(y, y1))
         area_limit = min(w*h, (x2-x1)*(y2-y1))

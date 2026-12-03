@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manifest Replay</title>
+<style>
+:root{font-family:Inter,system-ui,sans-serif;color:#132a26;background:#edf2ee}
+*{box-sizing:border-box} body{margin:0} main{max-width:1120px;margin:auto;padding:48px 24px}
+header,.toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+h1{font-size:clamp(2rem,5vw,3.5rem);margin:4px 0;letter-spacing:-.055em}
+h2{margin:0 0 12px} p{margin:6px 0;color:#465c54}
+button,input,select{font:inherit} button{background:#145449;color:white;border:0;border-radius:8px;padding:11px 16px;cursor:pointer}
+button:disabled{opacity:.55;cursor:default} input,select{padding:8px;border:1px solid #a6bab0;border-radius:6px;max-width:100%}
+section,details.panel{background:white;border:1px solid #cbdad1;border-radius:12px;padding:18px;margin-top:20px}
+summary{cursor:pointer;font-weight:650} progress{width:100%;accent-color:#247a67;height:16px}
+#totals{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}.badge{background:#edf2ee;border-radius:6px;padding:4px 8px;font-size:.85rem}
+.PASS{background:#dbf4e4;color:#125536}.FAIL,.ERROR{background:#fbe2dc;color:#842b1c}.INCONCLUSIVE{background:#fff0c9;color:#704909}
+.table{overflow-x:auto} table{width:100%;border-collapse:collapse;text-align:left} td,th{padding:12px 8px;border-bottom:1px solid #e0e8e2;vertical-align:top} th{font-size:.85rem;color:#465c54} td small{display:block;margin-top:5px;color:#465c54}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:16px;align-items:end}
+#labelCanvas[hidden]{display:none} #labelCanvas{width:100%;height:auto;display:block;touch-action:none;cursor:crosshair} #labelEditor[hidden]{display:none} #labelEditor{margin-top:12px} #labelBoxes li{margin:6px 0} #fixturePreview{margin:16px 0;padding:12px;background:#edf2ee;border-radius:8px} #fixtureMedia :is(img,video){display:block;max-width:100%;max-height:65vh;margin:auto}
+form label{display:grid;gap:6px} .wide{grid-column:1/-1} #notice{min-height:1.25em} .actions{display:flex;gap:8px;flex-wrap:wrap}
+</style>
+<main>
+<header><div><h1>Manifest Replay</h1><p id="manifest"></p></div><div class="actions"><button id="download" disabled>Download report</button><button id="refresh">Refresh cases</button><button id="run">Run suite</button></div></header>
+<section aria-label="Run progress">
+<div class="toolbar"><strong id="phase">Loading suite…</strong><span id="count"></span></div>
+<progress id="progress" value="0" max="1" aria-label="Cases completed"></progress>
+<p id="message" role="status"></p><p id="run-error" role="alert"></p><div id="totals"></div>
+</section>
+<details class="panel">
+<summary>Add an image or clip</summary>
+<form id="upload">
+<label>Image or clip<input name="media" type="file" required accept=".jpg,.jpeg,.png,.mp4,.mov,.mkv,.avi,.m4v"></label>
+<label>Case ID<input name="id" required maxlength="80" pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]*"></label>
+<label>Recording time (South Africa)<input type="datetime-local" name="recorded_at" required></label>
+<div><button id="save">Add to manifest</button></div>
+<p class="wide" id="notice" role="status"></p>
+</form>
+</details>
+<section>
+<div class="toolbar"><h2>Replay cases</h2><label>Status <select id="filter"><option value="">All cases</option><option>Pending</option><option>PASS</option><option>FAIL</option><option>INCONCLUSIVE</option><option>SKIPPED</option><option>ERROR</option></select></label></div>
+<div id="fixturePreview" hidden>
+<div class="toolbar"><h3 id="fixtureName"></h3><div class="actions"><a id="fixtureOpen" target="_blank" rel="noopener">Open original</a><button id="fixtureClose">Close preview</button></div></div>
+<div id="fixtureMedia"></div><p id="fixtureStatus" role="status"></p>
+</div>
+<section id="labelEditor" hidden aria-label="Label frame">
+<div class="toolbar"><h3 id="labelTitle"></h3><button id="labelClose">Close editor</button></div>
+<p>Choose an object class, then drag a box around each visible object.</p>
+<div class="actions"><label>Class <select id="labelClass"><option>person</option><option>car</option><option>motorcycle</option><option>bus</option><option>truck</option></select></label>
+<button id="labelSave" disabled>Save boxes</button><button id="labelEmpty" disabled>Save as no target objects</button></div>
+<canvas id="labelCanvas"></canvas><ul id="labelBoxes"></ul><p id="labelStatus" role="status"></p>
+</section>
+<div class="table"><table><thead><tr><th>Case</th><th>Reviewed frames</th><th>Detection result</th><th>Status</th></tr></thead><tbody id="cases"></tbody></table></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const statuses = ['PASS','FAIL','INCONCLUSIVE','SKIPPED','ERROR'];
+let current, pendingAction = false;
+const fixtureBase = null; // The admin app supplies its authenticated media route.
+let labeling = null;
+const canvas = $('labelCanvas');
+const context = canvas.getContext('2d');
+const point = event => {
+  const area = canvas.getBoundingClientRect();
+  const clamp = (value, size) => Math.round(Math.max(0, Math.min(size, value)));
+  return [clamp((event.clientX - area.left) * canvas.width / area.width, canvas.width),
+          clamp((event.clientY - area.top) * canvas.height / area.height, canvas.height)];
+};
+function paintLabels(draft) {
+  const editor = labeling;
+  if (!editor?.ready) return;
+  context.drawImage(editor.image, 0, 0);
+  context.strokeStyle = '#59ff9c';
+  context.fillStyle = '#59ff9c';
+  context.lineWidth = Math.max(2, canvas.width / 360);
+  context.font = `${Math.max(16, canvas.width / 55)}px system-ui`;
+  for (const item of [...editor.boxes, ...(draft ? [draft] : [])]) {
+    const [x1, y1, x2, y2] = item.box;
+    context.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    context.fillText(item.class, x1 + 3, y1 + Math.max(16, canvas.width / 55));
+  }
+}
+function updateLabels() {
+  paintLabels();
+  $('labelBoxes').replaceChildren(...labeling.boxes.map((item, index) => {
+    const row = document.createElement('li');
+    row.textContent = item.class + ' ';
+    const button = document.createElement('button');
+    button.textContent = 'Remove box';
+    button.onclick = () => { labeling.boxes.splice(index, 1); updateLabels(); };
+    row.append(button);
+    return row;
+  }));
+  $('labelSave').disabled = !labeling.ready || !labeling.boxes.length || labeling.saving;
+  $('labelEmpty').disabled = !labeling.ready || Boolean(labeling.boxes.length) || labeling.saving;
+}
+function openLabels(test, offset = null) {
+  test = current?.cases.find(item => item.id === test.id) || test;
+  if (offset === null && test.clip) return;
+  const annotation = offset === null ? test.training_annotation :
+    test.training_frames?.find(frame => frame.offset_ms === offset);
+  const editor = {id:test.id, offset, ready:false, image:new Image(), boxes:structuredClone(annotation?.objects || [])};
+  labeling = editor;
+  $('labelTitle').textContent = 'Label frame · ' + test.id + (offset === null ? '' : ` · ${(offset / 1000).toFixed(3)}s`);
+  $('labelStatus').textContent = 'Loading original frame…';
+  $('labelEditor').hidden = false;
+  canvas.hidden = true;
+  updateLabels();
+  editor.image.onload = () => {
+    if (labeling !== editor) return;
+    canvas.width = editor.image.naturalWidth;
+    canvas.height = editor.image.naturalHeight;
+    editor.ready = true;
+    canvas.hidden = false;
+    $('labelStatus').textContent = annotation?.status === 'reviewed_empty' ? 'Saved as no target objects.' : '';
+    updateLabels();
+  };
+  editor.image.onerror = () => { if (labeling === editor) $('labelStatus').textContent = 'Could not load the original frame.'; };
+  editor.image.src = fixtureBase + encodeURIComponent(test.id) + (offset === null ? '' : `/frame?offset_ms=${offset}`);
+  $('labelEditor').scrollIntoView({block:'nearest'});
+}
+function drawBox(event) {
+  const [x1, y1] = labeling.start, [x2, y2] = point(event);
+  return {class:$('labelClass').value, box:[Math.min(x1,x2),Math.min(y1,y2),Math.max(x1,x2),Math.max(y1,y2)]};
+}
+canvas.onpointerdown = event => {
+  if (!labeling?.ready || labeling.saving || labeling.pointer != null || event.button !== 0) return;
+  labeling.start = point(event);
+  labeling.pointer = event.pointerId;
+  canvas.setPointerCapture(event.pointerId);
+};
+canvas.onpointermove = event => { if (labeling?.pointer === event.pointerId) paintLabels(drawBox(event)); };
+canvas.onpointerup = event => {
+  if (labeling?.pointer !== event.pointerId) return;
+  const item = drawBox(event);
+  labeling.pointer = null;
+  if (item.box[2] - item.box[0] >= 2 && item.box[3] - item.box[1] >= 2) labeling.boxes.push(item);
+  updateLabels();
+};
+canvas.onpointercancel = () => { if (labeling) { labeling.pointer = null; paintLabels(); } };
+$('labelClose').onclick = () => { labeling = null; $('labelEditor').hidden = true; };
+async function saveLabels(status) {
+  const editor = labeling;
+  editor.saving = true;
+  updateLabels();
+  try {
+    const response = await fetch(fixtureBase + encodeURIComponent(editor.id) + '/labels', {
+      method:'PUT', headers:{'Content-Type':'application/json', 'X-Replay-Action':'label'},
+      body:JSON.stringify({status, width:canvas.width, height:canvas.height, offset_ms:editor.offset, objects:editor.boxes}),
+    });
+    if (!response.ok) throw Error((await response.json()).error || 'Could not save labels.');
+    if (labeling === editor) $('labelStatus').textContent = 'Training labels saved.';
+    await refresh(true);
+  } catch (error) {
+    if (labeling === editor) $('labelStatus').textContent = error.message;
+  } finally {
+    editor.saving = false;
+    if (labeling === editor) updateLabels();
+  }
+}
+$('labelSave').onclick = () => saveLabels('reviewed_objects');
+$('labelEmpty').onclick = () => saveLabels('reviewed_empty');
+function openFixture(test) {
+  const image = Boolean(test.image);
+  const url = fixtureBase + encodeURIComponent(test.id);
+  const media = document.createElement(image ? 'img' : 'video');
+  if (image) media.alt = 'Replay fixture for ' + test.id;
+  else { media.controls = true; media.preload = 'metadata'; media.playsInline = true; }
+  $('fixtureName').textContent = test.id;
+  $('fixtureOpen').href = url;
+  $('fixtureStatus').textContent = '';
+  $('fixtureMedia').replaceChildren(media);
+  if (!image) {
+    const label = document.createElement('button');
+    label.textContent = 'Label this frame';
+    label.disabled = true;
+    media.addEventListener('loadedmetadata', () => { label.disabled = false; });
+    label.onclick = () => {
+      media.pause();
+      openLabels(test, Math.round(media.currentTime * 1000));
+    };
+    $('fixtureMedia').append(label);
+  }
+  $('fixturePreview').hidden = false;
+  media.addEventListener('error', () => {
+    if (media.parentElement) $('fixtureStatus').textContent = 'Preview unavailable. Try opening the original.';
+  });
+  media.src = url;
+  $('fixturePreview').scrollIntoView({block:'nearest'});
+}
+$('fixtureClose').onclick = () => {
+  $('fixtureMedia').replaceChildren();
+  $('fixturePreview').hidden = true;
+};
+function render(data) {
+  current = data;
+  $('manifest').textContent = data.manifest;
+  const results = Object.values(data.results), running = data.phase === 'running';
+  $('phase').textContent = {running:'Replay running', idle:'Ready to replay', complete:'Replay complete', error:'Replay stopped'}[data.phase];
+  $('message').textContent = data.load_error || data.message;
+  const total = data.run_count ?? data.cases.length;
+  $('count').textContent = `${results.length} / ${total} cases completed`;
+  $('progress').max = total;
+  $('progress').value = results.length;
+  $('run').disabled = $('save').disabled = running || pendingAction;
+  $('download').disabled = data.phase !== 'complete';
+  $('totals').replaceChildren(...statuses.map(status => {
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + status;
+    badge.textContent = status + ' ' + results.filter(result => result.status === status).length;
+    return badge;
+  }));
+  $('cases').replaceChildren(...data.cases.flatMap(test => {
+    const result = data.results[test.id], status = result?.status || 'Pending', filter = $('filter').value;
+    if (filter && filter !== status) return [];
+    const row = document.createElement('tr');
+    const caseCell = row.insertCell();
+    caseCell.textContent = test.id;
+    const media = document.createElement('small');
+    media.textContent = (test.image ? 'Image' : 'Clip') + (test.camera_channel ? ' · Channel ' + test.camera_channel : '');
+    caseCell.append(media);
+    if (fixtureBase && (test.image || test.clip)?.blob) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = test.image ? 'View image' : 'Play clip';
+      button.onclick = () => openFixture(test);
+      caseCell.append(button);
+      if (test.image) {
+        const label = document.createElement('button');
+        label.type = 'button';
+        label.textContent = test.training_annotation ? 'Edit labels' : 'Label frame';
+        label.onclick = () => openLabels(test);
+        caseCell.append(label);
+      } else {
+        for (const frame of test.training_frames || []) {
+          const label = document.createElement('button');
+          label.textContent = `Edit ${(frame.offset_ms / 1000).toFixed(3)}s`;
+          label.onclick = () => openLabels(test, frame.offset_ms);
+          caseCell.append(label);
+        }
+      }
+    }
+    if (test.review?.notes) {
+      const notes = document.createElement('small');
+      notes.textContent = test.review.notes;
+      caseCell.append(notes);
+    }
+    const labels = test.image ? (test.training_annotation ? 1 : 0) : (test.training_frames?.length || 0);
+    row.insertCell().textContent = labels ? String(labels) : 'Unreviewed';
+    row.insertCell().textContent = result?.frames
+      ? `${result.matched} matched · ${result.missed} missed · ${result.extra} extra` : '—';
+    const statusCell = row.insertCell(), badge = document.createElement('span');
+    badge.className = 'badge ' + (statuses.includes(status) ? status : '');
+    badge.textContent = status;
+    statusCell.append(badge);
+    for (const note of [result?.reason || result?.error || test.replay_excluded_reason].filter(Boolean)) {
+      const detail = document.createElement('small');
+      detail.textContent = note;
+      statusCell.append(detail);
+    }
+    return [row];
+  }));
+}
+async function refresh(force = false) {
+  try {
+    const response = await fetch(force ? '/api/replay?refresh=1' : '/api/replay');
+    if (!response.ok) throw Error();
+    render(await response.json());
+  } catch { $('phase').textContent = 'Dashboard connection unavailable'; }
+}
+async function submit(url, body) {
+  pendingAction = true;
+  $('run').disabled = $('save').disabled = true;
+  try {
+    const response = await fetch(url, {method:'POST', headers:{'X-Replay-Action':'run'}, body});
+    if (!response.ok) throw Error((await response.json()).error || 'Request failed.');
+  } finally {
+    pendingAction = false;
+    await refresh();
+  }
+}
+$('refresh').onclick = () => refresh(true);
+$('filter').onchange = () => { if (current) render(current); };
+for (const [id, url] of [['run','/api/replay']]) {
+  $(id).onclick = async () => {
+    $('run-error').textContent = '';
+    try { await submit(url); }
+    catch (error) { $('run-error').textContent = error.message; }
+  };
+}
+$('upload').onsubmit = async event => {
+  event.preventDefault();
+  const data = new FormData(event.currentTarget), file = data.get('media');
+  const query = new URLSearchParams({filename:file.name, id:data.get('id'), recorded_at:data.get('recorded_at')});
+  $('notice').textContent = 'Saving fixture…';
+  try {
+    await submit('/api/cases?' + query, file);
+    $('upload').reset();
+    $('notice').textContent = 'Added to the shared replay suite.';
+  } catch (error) { $('notice').textContent = error.message; }
+};
+$('download').onclick = () => {
+  const cases = Object.values(current.results);
+  const totals = Object.fromEntries(statuses.map(status => [status, cases.filter(test => test.status === status).length]));
+  const url = URL.createObjectURL(new Blob([JSON.stringify({cases,totals}, null, 2)], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url; link.download = 'replay-report.json'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+(async function poll() {
+  await refresh();
+  setTimeout(poll, 1250);
+})();
+</script>

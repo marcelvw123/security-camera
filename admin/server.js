@@ -1,0 +1,392 @@
+import 'dotenv/config';
+import dotenv from 'dotenv';
+import express from 'express';
+import helmet from 'helmet';
+import sql from 'mssql';
+import { BlobServiceClient } from '@azure/storage-blob';
+import { DefaultAzureCredential } from '@azure/identity';
+import { pipeline } from 'node:stream/promises';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { parseRange } from './range.js';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { once } from 'node:events';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { BlockList } from 'node:net';
+import { replayRunner } from './replay-runner.js';
+import { draftId, replayScenarioApi, pinBlob, reviewFields, saveTrainingClip } from './replay-drafts.js';
+
+// Reuse the local API's Azure configuration when a separate admin .env is not supplied.
+// Existing environment and admin .env values always take precedence.
+let apiEnv = {};
+try { apiEnv = dotenv.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../securitycamera.api/.env'))); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+const sqlConnection = process.env.ADMIN_MSSQL_CONNECTION_STRING || apiEnv.MSSQL_CONNECTION_STRING;
+const storageConnection = process.env.ADMIN_AZURE_STORAGE_CONNECTION_STRING || apiEnv.AZURE_STORAGE_CONNECTION_STRING;
+const containerName = process.env.AZURE_STORAGE_CONTAINER || apiEnv.AZURE_STORAGE_CONTAINER;
+if (!sqlConnection || !containerName || (!storageConnection && !process.env.AZURE_STORAGE_ACCOUNT_URL)) throw new Error('Azure SQL and storage configuration is missing. See README.md.');
+const blobs = storageConnection ? BlobServiceClient.fromConnectionString(storageConnection) : new BlobServiceClient(process.env.AZURE_STORAGE_ACCOUNT_URL, new DefaultAzureCredential());
+const container = blobs.getContainerClient(containerName);
+const training = blobs.getContainerClient('camera-replay-fixtures');
+let poolPromise;
+sql.on('error', () => console.error('Database connection error'));
+function pool() { if (!poolPromise) poolPromise = sql.connect(sqlConnection).catch(e => { poolPromise = undefined; throw e; }); return poolPromise; }
+const app = express();
+const replayManifest = replayScenarioApi(process.env.REPLAY_SCENARIOS_API_URL,
+ process.env.REPLAY_SCENARIOS_TOKEN);
+const port = Number(process.env.PORT || 3001);
+const lanHost = process.env.ADMIN_LAN_HOST?.trim();
+const lanPassword = process.env.ADMIN_LAN_PASSWORD;
+const lanSubnet = new BlockList();
+const digest = value => createHash('sha256').update(value).digest();
+let lanCredentials;
+if (lanHost) {
+ const address = Object.values(networkInterfaces()).flat().find(entry =>
+  entry.family === 'IPv4' && !entry.internal && entry.address === lanHost && entry.cidr);
+ if (!address || !/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(lanHost) || !lanPassword || lanPassword.length < 16) {
+  throw new Error('LAN access requires a local private IPv4 address and a password of at least 16 characters.');
+ }
+ lanSubnet.addSubnet(lanHost, Number(address.cidr.split('/')[1]));
+ lanCredentials = digest(Buffer.from(`admin:${lanPassword}`, 'utf8'));
+}
+app.disable('x-powered-by');
+app.use(helmet({contentSecurityPolicy: {directives: {defaultSrc:["'self'"], scriptSrc:["'self'"], styleSrc:["'self'"], imgSrc:["'self'",'data:'], mediaSrc:["'self'"], objectSrc:["'none'"], frameAncestors:["'none'"], upgradeInsecureRequests:null}}}));
+app.use((req,res,next) => { res.set('Cache-Control','no-store'); next(); });
+// Check the connection and Host separately so a LAN client cannot pose as localhost.
+app.use((req,res,next) => {
+ const host = (req.headers.host || '').toLowerCase();
+ const socket = req.socket;
+ if (socket.localAddress === '127.0.0.1') {
+  if (socket.remoteAddress !== '127.0.0.1' || !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return res.sendStatus(403);
+ } else {
+  if (!lanCredentials || socket.localAddress !== lanHost || host !== `${lanHost}:${port}` ||
+      !socket.remoteAddress || !lanSubnet.check(socket.remoteAddress)) return res.sendStatus(403);
+  const token = /^Basic ([A-Za-z0-9+/]+=*)$/i.exec(req.headers.authorization || '')?.[1];
+  if (!token || !timingSafeEqual(digest(Buffer.from(token,'base64')), lanCredentials)) {
+   return res.set('WWW-Authenticate','Basic realm="Camera Archive", charset="UTF-8"').sendStatus(401);
+  }
+ }
+ const publicAsset = req.method === 'GET' && ['/style.css', '/app.js'].includes(req.path);
+ const navigation = req.method === 'GET' && req.path === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
+ if (req.headers['sec-fetch-site'] === 'cross-site' && !publicAsset && !navigation) return res.sendStatus(403);
+ next();
+});
+const replayFixtureTypes = new Map([
+ ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.png', 'image/png'],
+ ['.mp4', 'video/mp4'], ['.m4v', 'video/mp4'], ['.mov', 'video/quicktime'],
+ ['.mkv', 'video/x-matroska'], ['.avi', 'video/x-msvideo'],
+]);
+const trainingClasses = new Set(['person', 'car', 'motorcycle', 'bus', 'truck']);
+const runFfmpeg = promisify(execFile);
+function replayOffset(value) {
+ return Number.isSafeInteger(value) && value >= 0 && value <= 86400000;
+}
+app.get('/replay/media/:id/frame', async (req, res, next) => {
+ try {
+  const {id} = req.params;
+  const raw = req.query.offset_ms;
+  const offset = Number(raw);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id) ||
+      typeof raw !== 'string' || !/^\d+$/.test(raw) || !replayOffset(offset)) return res.sendStatus(400);
+  const scenario = await replayManifest.read(id);
+  if (!scenario?.clip?.blob) return res.sendStatus(404);
+  const {stdout} = await runFfmpeg('ffmpeg', ['-v','error','-ss',(offset / 1000).toFixed(3),'-i',
+   `http://127.0.0.1:${port}/replay/media/${encodeURIComponent(id)}`,
+   '-map','0:v:0','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'],
+   {encoding:'buffer',timeout:30000,maxBuffer:25 * 1024 * 1024});
+  return stdout.length ? res.type('png').send(stdout) : res.sendStatus(404);
+ } catch (error) { next(error); }
+});
+app.put('/replay/media/:id/labels', express.json({limit:'64kb'}), async (req, res, next) => {
+ try {
+  if (req.get('X-Replay-Action') !== 'label') return res.sendStatus(403);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(req.params.id)) return res.sendStatus(400);
+  const {status, width, height, objects, offset_ms: offset} = req.body || {};
+  const valid = Number.isInteger(width) && width > 0 && width <= 32768 &&
+   Number.isInteger(height) && height > 0 && height <= 32768 &&
+   Array.isArray(objects) && objects.length <= 500 &&
+   (objects.length ? status === 'reviewed_objects' : status === 'reviewed_empty') &&
+   objects.every(item => {
+    if (!trainingClasses.has(item?.class) || !Array.isArray(item.box) ||
+        item.box.length !== 4 || !item.box.every(Number.isInteger)) return false;
+    const [x1,y1,x2,y2] = item.box;
+    return x1 >= 0 && y1 >= 0 && x2 <= width && y2 <= height && x2 > x1 && y2 > y1;
+   });
+  if (!valid) return res.status(400).json({error:'Review the classes and box coordinates.'});
+  const scenario = await replayManifest.read(req.params.id);
+  const fixture = scenario?.image || scenario?.clip;
+  if (!fixture?.sha256) return res.status(404).json({error:'Replay case not found.'});
+  if (scenario.image ? offset != null : !replayOffset(offset)) {
+   return res.status(400).json({error:'Choose a valid clip frame.'});
+  }
+  const annotation = {status, width, height, sha256:fixture.sha256, reviewed_at:new Date().toISOString(),
+   objects:objects.map(item => ({class:item.class, box:item.box}))};
+  if (scenario.image) scenario.training_annotation = annotation;
+  else {
+   const frames = (scenario.training_frames || []).filter(frame => frame.offset_ms !== offset);
+   frames.push({...annotation, offset_ms:offset});
+   scenario.training_frames = frames.sort((a,b) => a.offset_ms-b.offset_ms);
+  }
+  await replayManifest.save(scenario);
+  res.json({status:'saved'});
+ } catch (error) { next(error); }
+});
+app.get('/replay/media/:id', async (req, res, next) => {
+ try {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(req.params.id)) return res.sendStatus(400);
+  const scenario = await replayManifest.read(req.params.id);
+  const fixture = scenario?.image || scenario?.clip;
+  if (typeof fixture?.blob !== 'string') return res.sendStatus(404);
+  const type = replayFixtureTypes.get(path.extname(fixture.blob).toLowerCase());
+  if (!type) return res.sendStatus(415);
+  const blob = training.getBlobClient(fixture.blob);
+  const options = fixture.etag ? {conditions:{ifMatch:fixture.etag}} : {};
+  const {contentLength: size, etag} = await blob.getProperties(options);
+  const range = parseRange(req.get('Range'), size);
+  if (range === false) return res.set('Content-Range', `bytes */${size}`).sendStatus(416);
+  const start = range?.start ?? 0;
+  const end = range?.end ?? size - 1;
+  const length = end - start + 1;
+  res.status(range ? 206 : 200).set({
+   'Content-Type':type, 'Content-Length':String(length), 'Accept-Ranges':'bytes',
+   'Content-Disposition':'inline',
+  });
+  if (range) res.set('Content-Range', `bytes ${start}-${end}/${size}`);
+  if (req.method === 'HEAD') return res.end();
+  const abort = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) abort.abort(); });
+  const download = await blob.download(start, length, {conditions:{ifMatch:etag}, abortSignal:abort.signal});
+  await pipeline(download.readableStreamBody, res);
+ } catch (error) {
+  if (res.destroyed) return;
+  if (error.statusCode === 404 || error.statusCode === 412) {
+   res.removeHeader('Content-Length');
+   return res.sendStatus(error.statusCode);
+  }
+  if (!res.headersSent) res.removeHeader('Content-Length');
+  next(error);
+ }
+});
+app.use('/replay', replayRunner({
+ root: process.env.ADMIN_REPLAY_ROOT || fileURLToPath(new URL('../', import.meta.url)),
+ python: process.env.ADMIN_REPLAY_PYTHON || fileURLToPath(new URL('../.venv/bin/python', import.meta.url)),
+}));
+app.get('/api/homes',async(req,res,next)=>{try {
+ const result=await (await pool()).request().query(`SELECT DeviceId, Name, IsActive, LastSeenAt FROM dbo.Devices ORDER BY COALESCE(Name,DeviceId),DeviceId`);
+ res.json(result.recordset);
+} catch(e){next(e);} });
+const replayCaseRoute='/api/replay-cases/:source/:device/:id';
+function replayIdentity(req,res,next) {
+ const {source,device,id}=req.params;
+ if (!['archive','alert'].includes(source) || !device || device.length>100 || !id || id.length>100 ||
+     (source==='archive'&&!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return res.sendStatus(400);
+ res.locals.draftId=draftId(source,device,id);
+ next();
+}
+app.get(replayCaseRoute,replayIdentity,async(req,res,next)=>{try {
+ res.json({draft:await replayManifest.read(res.locals.draftId)});
+} catch(error){next(error);} });
+app.put(replayCaseRoute,replayIdentity,express.json({limit:'12kb'}),async(req,res,next)=>{try {
+ const fields=reviewFields({...req.body, expectedAlert:'none', sensitivity:5, start:null, end:null});
+ if (fields) delete fields.expected_alerts;
+ if (!fields) return res.status(400).json({error:'Check the camera channel and recording time.'});
+ const {source,device,id}=req.params;
+ const request=(await pool()).request().input('device',sql.NVarChar(100),device).input('id',sql.NVarChar(100),id);
+ const result=await request.query(source==='archive'
+  ? `SELECT BlobName,Filename,CreatedAt,MetadataJson,Kind FROM dbo.MediaArchive WHERE DeviceId=@device AND MediaId=TRY_CONVERT(uniqueidentifier,@id) AND Status=N'verified' AND Kind IN (N'motion',N'object',N'image')`
+  : `SELECT v.BlobName,v.Filename,v.CreatedAt,matched.MetadataJson,matched.BlobName AS ReplayBlobName
+     FROM dbo.VideoClips v OUTER APPLY (
+      SELECT TOP 1 m.MetadataJson,m.BlobName FROM dbo.MediaArchive m
+      WHERE m.DeviceId=v.DeviceId AND m.Filename=v.Filename AND m.Status=N'verified' AND m.Kind=N'object'
+      ORDER BY ABS(DATEDIFF_BIG(second,m.CreatedAt,v.CreatedAt)),m.MediaId
+     ) matched
+     WHERE v.DeviceId=@device AND v.ClipId=@id AND v.Status=N'uploaded'`);
+ const row=result.recordset[0];
+ if (!row) return res.status(404).json({error:'The media is no longer available.'});
+ if (row.Kind === 'image') {
+  const pinned = await pinBlob(container, row.BlobName);
+  const image = await saveTrainingClip(container, training, pinned);
+  const previous = await replayManifest.read(res.locals.draftId);
+  if (previous?.review?.label) fields.review.label = previous.review.label;
+  delete fields.replay_settings;
+  const draft = {id:res.locals.draftId, ...fields, image,
+   ...(previous?.training_annotation?.sha256 === image.sha256
+    ? {training_annotation:previous.training_annotation} : {}),
+   ...(previous?.replay_excluded_reason ? {replay_excluded_reason:previous.replay_excluded_reason} : {}),
+   archive_source:{source,device_id:device,media_id:id,filename:row.Filename}};
+  await replayManifest.save(draft);
+  return res.json({draft});
+ }
+ const metadata=JSON.parse(row.MetadataJson || '{}')?.detections;
+ const linked=metadata?.evidence;
+ const events=Array.isArray(metadata?.alert_events) ? metadata.alert_events : [];
+ const event=events.find(item=>Number.isFinite(item?.live_trigger_offset_seconds) && item?.captured_at) || events[0];
+ if (event?.scenario==='instant_human') {
+  if (Array.isArray(event.instant_human_areas)) fields.replay_settings.instant_human_areas=event.instant_human_areas;
+  else if (Array.isArray(event.instant_human_area)) fields.replay_settings.instant_human_areas=[event.instant_human_area];
+ }
+ async function findImage(filename) {
+  if (typeof filename!=='string' || !filename || filename.length>255) return null;
+  const matches=await (await pool()).request().input('device',sql.NVarChar(100),device)
+   .input('filename',sql.NVarChar(255),filename).input('created',sql.DateTime2,row.CreatedAt)
+   .query(`SELECT TOP 1 BlobName FROM dbo.MediaArchive WHERE DeviceId=@device AND Filename=@filename AND Status=N'verified' AND Kind=N'image' ORDER BY ABS(DATEDIFF_BIG(second,CreatedAt,@created)),MediaId`);
+  return matches.recordset[0];
+ }
+ const offset=event?.live_trigger_offset_seconds;
+ const evidence=await findImage(Array.isArray(linked) ? linked[0] : null);
+ const [clip,evidenceFrame]=await Promise.all([
+  pinBlob(container,Number.isFinite(offset) && row.ReplayBlobName ? row.ReplayBlobName : row.BlobName),
+  evidence ? pinBlob(container,evidence.BlobName) : null
+ ]);
+ let trainingClip;
+ try { trainingClip=await saveTrainingClip(container,training,clip); }
+ catch(error) {
+  console.error('Training clip copy failed:',error.code || error.message);
+  return res.status(502).json({error:'Could not store the training clip in Azure. The case was not added to the replay manifest. Try again.'});
+ }
+ const previous=await replayManifest.read(res.locals.draftId);
+ if (previous?.review?.label) fields.review.label=previous.review.label;
+ const draft={id:res.locals.draftId,...fields,clip:trainingClip,training_clip:trainingClip,evidence_frame:evidenceFrame,
+  ...(previous?.clip?.sha256 === trainingClip.sha256 && previous.training_frames ? {training_frames:previous.training_frames} : {}),
+  ...(event?.captured_at ? {alert_capture_time:event.captured_at} : {}),
+  ...(Number.isFinite(offset) ? {live_trigger_offset_seconds:offset} : {}),
+  ...(previous?.replay_excluded_reason ? {replay_excluded_reason:previous.replay_excluded_reason} : {}),
+  archive_source:{source,device_id:device,media_id:id,filename:row.Filename}};
+ await replayManifest.save(draft);
+ res.json({draft});
+} catch(error){next(error);} });
+const kinds=new Set(['all','motion','object','image','alerts']);
+app.get('/api/media',async(req,res,next)=>{try {
+ const kind=String(req.query.kind || 'all'); const device=String(req.query.device || ''); const page=Number(req.query.page || 1);
+ const filename=String(req.query.filename || '').trim();
+ if(!kinds.has(kind)||device.length>100||filename.length>255||!Number.isInteger(page)||page<1||page>10000) return res.status(400).json({error:'Invalid filter'});
+ const db=await pool(), request=db.request().input('device',sql.NVarChar(100),device).input('offset',sql.Int,(page-1)*30).input('take',sql.Int,31).input('filename',sql.NVarChar(255),filename);
+ let query;
+ if(kind==='alerts') query=`
+  WITH alert_page AS (
+   SELECT v.ClipId,v.DeviceId,v.Filename,v.Camera,v.ContentType,v.CreatedAt,v.Detected,v.Scenario
+   FROM dbo.VideoClips v JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
+   WHERE v.Status=N'uploaded' AND (@device=N'' OR v.DeviceId=@device)
+    AND (@filename=N'' OR CHARINDEX(@filename,v.Filename)>0)
+   ORDER BY v.CreatedAt DESC,v.ClipId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+  )
+  SELECT v.ClipId AS Id,v.DeviceId,d.Name AS DeviceName,v.Filename,v.Camera,v.ContentType,v.CreatedAt,
+   v.Detected AS Summary,v.Scenario AS Scenario,matched.AlertEvents,
+   CAST(NULL AS nvarchar(20)) AS Review,N'alert' AS Kind
+  FROM alert_page v
+  JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
+  OUTER APPLY (
+   SELECT TOP 1 JSON_QUERY(CASE WHEN ISJSON(m.MetadataJson)=1 THEN m.MetadataJson END,'$.detections.alert_events') AS AlertEvents
+   FROM dbo.MediaArchive m
+   WHERE m.DeviceId=v.DeviceId AND m.Filename=v.Filename AND m.Kind=N'object'
+    AND m.Status=N'verified' AND ISJSON(m.MetadataJson)=1
+   ORDER BY ABS(DATEDIFF_BIG(second,v.CreatedAt,m.CreatedAt)),m.MediaId
+  ) matched
+  ORDER BY v.CreatedAt DESC,v.ClipId DESC`;
+ else {
+  request.input('kind',sql.NVarChar(20),kind);
+  query=`
+   WITH archive_page AS (
+    SELECT m.MediaId,m.DeviceId,d.Name AS DeviceName,m.Filename,m.ContentType,m.CreatedAt,m.Review,m.Kind
+    FROM dbo.MediaArchive m JOIN dbo.Devices d ON d.DeviceId=m.DeviceId
+    WHERE m.Status=N'verified' AND (@device=N'' OR m.DeviceId=@device)
+     AND (@kind=N'all' OR m.Kind=@kind)
+     AND (@filename=N'' OR CHARINDEX(@filename,m.Filename)>0)
+    ORDER BY m.CreatedAt DESC,m.MediaId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+   )
+   SELECT CONVERT(nvarchar(36),m.MediaId) AS Id,m.DeviceId,m.DeviceName,m.Filename,m.ContentType,
+    m.CreatedAt,m.Review,m.Kind,CAST(NULL AS nvarchar(255)) AS Camera,
+    CAST(NULL AS nvarchar(1000)) AS Summary,CAST(NULL AS nvarchar(max)) AS MetadataJson,
+    CAST(CASE WHEN m.Kind IN (N'motion',N'object') AND EXISTS (
+     SELECT 1 FROM dbo.VideoClips v
+     WHERE v.DeviceId=m.DeviceId AND v.Filename=m.Filename AND v.Status=N'uploaded'
+      AND NULLIF(TRIM(v.Scenario),N'') IS NOT NULL AND TRIM(v.Scenario)<>N'no_scenario_detected'
+    ) THEN 1 ELSE 0 END AS bit) AS HasAlert
+   FROM archive_page m
+   ORDER BY m.CreatedAt DESC,m.MediaId DESC`;
+ }
+ const rows=(await request.query(query)).recordset;
+ const items=rows.slice(0,30).map(({AlertEvents,...row})=>{
+  if (row.Kind!=='alert') return row;
+  const events=JSON.parse(AlertEvents || 'null');
+  const scenarios=Array.isArray(events) ? events.map(event=>event?.scenario).filter(s=>typeof s==='string' && s) : [];
+  return {...row,Scenarios:[...new Set(scenarios.length ? scenarios : [row.Scenario].filter(s=>s && s!=='no_scenario_detected'))]};
+ });
+ res.json({items,hasMore:rows.length>30,page});
+} catch(e){next(e);} });
+app.get('/api/content/:source/:device/:id',async(req,res,next)=>{try {
+ const {source,device,id}=req.params; if(device.length>100 || id.length>100 || !['archive','alert'].includes(source) || (source==='archive'&&!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return res.sendStatus(400);
+ const request=(await pool()).request().input('device',sql.NVarChar(100),device).input('id',sql.NVarChar(100),id);
+ const result=await request.query(source==='archive' ? `SELECT BlobName,ContentType FROM dbo.MediaArchive WHERE DeviceId=@device AND MediaId=TRY_CONVERT(uniqueidentifier,@id) AND Status=N'verified'` : `SELECT BlobName,ContentType FROM dbo.VideoClips WHERE DeviceId=@device AND ClipId=@id AND Status=N'uploaded'`);
+ if(!result.recordset.length) return res.sendStatus(404);
+ console.info(JSON.stringify({event:'media_access',actor:'local-user',device,source,at:new Date().toISOString()}));
+ const row=result.recordset[0], blob=container.getBlobClient(row.BlobName), props=await blob.getProperties(), size=props.contentLength;
+ if(!Number.isSafeInteger(size)||size<1) return res.sendStatus(404);
+ const range=parseRange(req.headers.range,size); if(range===false) {res.set('Content-Range',`bytes */${size}`);return res.sendStatus(416);}
+ const start=range?.start || 0, count=range ? range.end-range.start+1 : size;
+ const download=await blob.download(start,count); res.status(range?206:200).set({'Content-Type': /^video\/mp4$/i.test(row.ContentType)?'video/mp4':/^image\/(jpeg|png|webp)$/i.test(row.ContentType)?row.ContentType:'application/octet-stream','Content-Length':String(count),'Accept-Ranges':'bytes','Content-Disposition':'inline','X-Content-Type-Options':'nosniff'});
+ if(range) res.set('Content-Range',`bytes ${range.start}-${range.end}/${size}`);
+ res.on('close',()=>download.readableStreamBody?.destroy()); await pipeline(download.readableStreamBody,res);
+} catch(e) { if(!res.headersSent) next(e); } });
+// Complete the MP4 before serving it so browsers can request byte ranges.
+let activeConversions = 0;
+app.get('/api/play/:source/:device/:id', async (req,res,next) => {
+ const {source,device,id}=req.params;
+ if (!['archive','alert'].includes(source) || device.length>100 || id.length>100 || !device || !id || (source==='archive'&&!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return res.sendStatus(400);
+ if (activeConversions >= 3) return res.status(503).send('Too many videos are being opened.');
+ const url=`http://127.0.0.1:${port}/api/content/${source}/${encodeURIComponent(device)}/${encodeURIComponent(id)}`;
+ activeConversions++;
+ let directory, output, code;
+ const cleanup=async()=>{
+  if (directory) await rm(directory,{recursive:true,force:true}).catch(error=>console.error('Playback cleanup failed:',error.code));
+ };
+ try {
+  directory=await mkdtemp(path.join(tmpdir(),'camera-play-'));
+  if (res.destroyed) { await cleanup(); return; }
+  output=path.join(directory,'clip.mp4');
+  const child=spawn('ffmpeg',['-nostdin','-loglevel','error','-rw_timeout','30000000','-i',url,'-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',output],{stdio:'ignore'});
+  let forceStop;
+  const stop=()=>{
+   if (!child.kill('SIGTERM')) return;
+   forceStop=setTimeout(()=>child.kill('SIGKILL'),2000);
+   forceStop.unref();
+  };
+  res.once('close',stop);
+  try { [code]=await once(child,'close'); }
+  finally {
+   clearTimeout(forceStop);
+   res.off('close',stop);
+  }
+ } catch(error) {
+  await cleanup();
+  if (!res.destroyed) next(error);
+  return;
+ } finally {
+  activeConversions--;
+ }
+ if (res.destroyed || code!==0) {
+  await cleanup();
+  if (!res.destroyed) res.status(502).send('This video could not be opened.');
+  return;
+ }
+ res.sendFile(output,{cacheControl:false},error=>{
+  void cleanup();
+  if (!error || res.destroyed) return;
+  if (error.status===416) return res.set(error.headers).sendStatus(416);
+  next(error);
+ });
+});
+app.use(express.static(path.join(path.dirname(fileURLToPath(import.meta.url)),'public'),{index:'index.html'}));
+app.use((err,req,res,next)=>{ console.error('Request failed:',err.code || err.name || 'error'); if(!res.headersSent) res.status(500).json({error:'The request could not be completed.'}); });
+for (const host of ['127.0.0.1', lanHost].filter(Boolean)) {
+ app.listen(port,host,error=>{
+  if (error) {
+   console.error('Could not open admin listener:',error.code);
+   process.exit(1);
+  }
+  console.log(`Admin application listening at http://${host}:${port}`);
+ });
+}

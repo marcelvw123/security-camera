@@ -8,8 +8,7 @@
       "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
       "alert_capture_time": "2026-11-24T00:32:47.024142+02:00",
       "clip": {
-        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/object/b80bb1d4-0100-4099-913a-c928e42f1728/object_manual_302_20261124_003249_903618.mp4",
-        "etag": "\"0x8DF49B1C552A7D7\"",
+        "blob": "channel-302-overnight-glare.mp4",
         "sha256": "f3ded7850bea990e9514399787faa9ff0e95667e026a9de08bc2bbfc15a22b05"
       },
       "evidence_frame": null,
@@ -27,8 +26,7 @@
       "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
       "alert_capture_time": "2026-11-24T02:51:46.635824+02:00",
       "clip": {
-        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/object/ae6b5787-900a-4e85-9c1e-e878c60fda47/object_manual_101_20261124_025149_421177.mp4",
-        "etag": "\"0x8DF49C53D04A02E\"",
+        "blob": "channel-101-overnight-streetlight.mp4",
         "sha256": "0e2486f2c33b389b8d3ad2863d80fefdb694928e5ddf5682091423c4b10805ce"
       },
       "evidence_frame": {
@@ -49,8 +47,7 @@
       "recorded_at": "2026-11-24T16:44:23+02:00",
       "replay_settings": {"motion_algorithm": "difference", "sensitivity": 5, "exclusions": []},
       "clip": {
-        "blob": "archive/e15e90f7d5e3f0b1996222f80cb035e70decbb0cfefe6590de7beb9f188ec36f/motion/a6c63ae0-aef3-4f9f-a374-ad21b1f2dad2/motion_Manual_Channel_302_20261124_164428_202791.mp4",
-        "etag": "\"0x8DF4A39819703DC\"",
+        "blob": "channel-302-daytime-two-people-missed.mp4",
         "sha256": "3fc376211826fe694166645f0b5bc820dc1a64d119c501c3d7f9e502c4d599c9"
       },
       "clean_frame": {

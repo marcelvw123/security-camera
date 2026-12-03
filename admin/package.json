@@ -1,0 +1,1 @@
+{"name":"securitycamera-admin","version":"1.0.0","private":true,"type":"module","scripts":{"start":"node server.js","test":"node --test"},"dependencies":{"@azure/identity":"^4.13.0","@azure/storage-blob":"^12.30.0","dotenv":"^17.2.3","express":"^5.2.1","helmet":"^8.1.0","mssql":"^12.2.0"}}

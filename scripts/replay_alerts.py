@@ -1,4 +1,4 @@
-"""Replay Blob clips and images through the camera app and compare alert decisions."""
+"""Replay labeled images and clip frames through the camera detector."""
 
 import argparse
 from collections import Counter
@@ -6,12 +6,13 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 import logging
+import subprocess
 import os
 from pathlib import Path
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def download_fixture(container_url, sas, fixture, destination):
     blob_url = container_url.rstrip('/') + '/' + quote(fixture['blob'], safe='/')
-    request = Request(f'{blob_url}?{sas}', headers={'If-Match': fixture['etag']})
+    request = Request(f'{blob_url}?{sas}', headers={'If-Match': fixture['etag']} if fixture.get('etag') else {})
     digest = hashlib.sha256()
     with urlopen(request, timeout=30) as response, destination.open('wb') as output:
         while chunk := response.read(1024 * 1024):
@@ -75,7 +76,7 @@ def live_trigger_coverage(case, duration, warmup):
     return None
 
 
-def replay_case(case, path, detector):
+def replay_case(case, path, detector, work_dir=None):
     recorded_at = datetime.fromisoformat(case['recorded_at'])
     if recorded_at.utcoffset() is None:
         raise ValueError('Recording time needs a timezone offset')
@@ -117,13 +118,14 @@ def replay_case(case, path, detector):
         frames_read = True
         duration = video_duration
 
+    work_dir = path.parent if work_dir is None else work_dir
     run_detection(str(path), case['id'], set(), lambda: False,
                   motion_sensitivity=settings['sensitivity'], excluded_areas=settings['exclusions'],
                   motion_algorithm=settings['motion_algorithm'], object_detector=detector,
                   instant_human_areas_provider=(lambda: instant_areas) if instant_areas else None,
                   object_source_id=source_id,
                   replay={'path': path, 'recorded_at': recorded_at,
-                          'motion_dir': path.parent / 'motion', 'object_dir': path.parent / 'object'},
+                          'motion_dir': work_dir / 'motion', 'object_dir': work_dir / 'object'},
                   replay_check_callback=checks, replay_progress_callback=progress)
     if not frames_read:
         raise RuntimeError('Replay decoded no frames')
@@ -132,87 +134,97 @@ def replay_case(case, path, detector):
     return alerts, duration, MOTION_WARMUP_SECONDS
 
 
+def replay_storage(cases):
+    url = urlsplit(os.environ.get('REPLAY_BLOB_CONTAINER_URL', ''))
+    fixtures_sas = (os.environ.get('REPLAY_BLOB_FIXTURES_SAS') or os.environ.get('REPLAY_BLOB_IMAGE_SAS', '')).strip().lstrip('?')
+    remote_cases = [case for case in cases if not case.get('replay_excluded_reason')
+                    and 'local_file' not in case.get('image', case.get('clip', {}))]
+    if remote_cases and (url.scheme != 'https' or not url.hostname or url.username
+                         or url.password or url.query or url.fragment):
+        raise ValueError('Set REPLAY_BLOB_CONTAINER_URL to the HTTPS URL for camera-replay-fixtures')
+    if remote_cases and 'sig' not in parse_qs(fixtures_sas):
+        raise ValueError('Set REPLAY_BLOB_FIXTURES_SAS to a read-only SAS for camera-replay-fixtures')
+    return f'{url.scheme}://{url.netloc}/camera-replay-fixtures', fixtures_sas
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manifest', type=Path, default=ROOT / 'tests/fixtures/replay_manifest.json')
+    parser.add_argument('--manifest', type=Path, help='Replay an explicit local migration or troubleshooting manifest')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--local-only', action='store_true', help='Replay locally uploaded fixtures only')
     args = parser.parse_args()
-    container = os.environ.get('REPLAY_BLOB_CONTAINER_URL', '')
-    sas = os.environ.get('REPLAY_BLOB_SAS', '').strip().lstrip('?')
-    url = urlsplit(container)
-    if not sas or url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
-        parser.error('Set REPLAY_BLOB_CONTAINER_URL to a private HTTPS container URL and REPLAY_BLOB_SAS to a read-only SAS')
-    manifest = json.loads(args.manifest.read_text())
+    from app_config import load_dotenv
+    from replay_scenarios_client import load_scenarios
+    load_dotenv()
+    try:
+        manifest = json.loads(args.manifest.read_text()) if args.manifest else load_scenarios()
+    except (OSError, ValueError):
+        parser.error('Could not load replay scenarios. Check API credentials and deployment.')
     if manifest.get('schema_version') != 1 or not manifest.get('cases'):
         parser.error('Expected a non-empty version 1 replay manifest')
-    fixtures_sas = (os.environ.get('REPLAY_BLOB_FIXTURES_SAS') or os.environ.get('REPLAY_BLOB_IMAGE_SAS', '')).strip().lstrip('?')
-    if any(not case.get('replay_excluded_reason') and (
-        'image' in case or case.get('clip', {}).get('container') == 'camera-replay-fixtures'
-    ) for case in manifest['cases']) and not fixtures_sas:
-        parser.error('Set REPLAY_BLOB_FIXTURES_SAS to a read-only SAS for the private camera-replay-fixtures container')
-    fixtures_container = f'{url.scheme}://{url.netloc}/camera-replay-fixtures'
+    if args.local_only:
+        manifest['cases'] = [case for case in manifest['cases']
+                             if 'local_file' in case.get('image', case.get('clip', {}))]
+        if not manifest['cases']:
+            parser.error('The manifest has no local fixtures')
+    try:
+        fixtures_container, fixtures_sas = replay_storage(manifest['cases'])
+    except ValueError as error:
+        parser.error(str(error))
 
-    from object_detection import SharedObjectDetector
-    logging.getLogger().setLevel(logging.ERROR)
-    detector = SharedObjectDetector(ROOT / 'models/yolo11n.pt', interval=.5)
-    deadline = time.monotonic() + 60
-    while detector.health() == 'starting' and time.monotonic() < deadline:
-        time.sleep(.1)
-    if detector.health() != 'ready':
-        parser.exit(2, 'ERROR: Detector and person verifier must both be ready before replay\n')
-
+    import torch
+    from ultralytics import YOLO
+    from object_detection import predict_full_frame
+    from replay_object_checks import replay_labeled_frame
+    torch.set_num_threads(2)
+    model = None
     results = []
-    print('Camera alert replay. WhatsApp delivery disabled.', flush=True)
+    print('Camera object-label replay.', flush=True)
     for case in manifest['cases']:
-        expected = case['expected_alerts']
-        alternatives = case.get('expected_alert_alternatives', [])
-        acceptable = [expected, *alternatives]
-        result = {'id': case['id'], 'expected_alerts': expected}
-        if alternatives:
-            result['expected_alert_alternatives'] = alternatives
-        if reason := case.get('replay_excluded_reason'):
+        result = {'id': case['id']}
+        fixture = case.get('image', case.get('clip'))
+        annotations = [case.get('training_annotation')] if 'image' in case else case.get('training_frames', [])
+        annotations = [label for label in annotations if label and label.get('sha256') == fixture.get('sha256')]
+        reason = case.get('replay_excluded_reason') or (None if annotations else 'No reviewed object labels')
+        if reason:
             result.update(status='SKIPPED', reason=reason)
             print(f'SKIPPED  {case["id"]}  {reason}', flush=True)
             results.append(result)
             continue
         try:
             with tempfile.TemporaryDirectory(prefix='camera-alert-replay-') as directory:
-                if 'image' in case:
-                    fixture, fixture_container, fixture_sas = case['image'], fixtures_container, fixtures_sas
+                fixture = case.get('image', case.get('clip'))
+                if 'local_file' in fixture:
+                    root = (args.manifest.parent / 'replay_media').resolve()
+                    path = (root / fixture['local_file']).resolve()
+                    if root != path.parent:
+                        raise ValueError('Invalid local fixture path')
+                    with path.open('rb') as media:
+                        digest = hashlib.sha256()
+                        while chunk := media.read(1024 * 1024):
+                            digest.update(chunk)
+                    if digest.hexdigest() != fixture['sha256']:
+                        raise ValueError('Fixture checksum did not match the manifest')
                 else:
-                    fixture, fixture_container, fixture_sas = case['clip'], container, sas
-                    if fixture.get('container') == 'camera-replay-fixtures':
-                        fixture_container, fixture_sas = fixtures_container, fixtures_sas
-                    elif fixture.get('container'):
+                    if fixture.get('container', 'camera-replay-fixtures') != 'camera-replay-fixtures':
                         raise ValueError('Unknown replay fixture container')
-                path = Path(directory) / ('fixture' + Path(fixture['blob']).suffix)
-                download_fixture(fixture_container, fixture_sas, fixture, path)
-                alerts, duration, warmup = replay_case(case, path, detector)
-                coverage_issue = live_trigger_coverage(case, duration, warmup)
-            actual = Counter(alert['scenario'] for alert in alerts)
-            wanted = min((Counter(option) for option in acceptable),
-                         key=lambda option: sum((actual - option).values()) + sum((option - actual).values()))
-            # Image cases have explicit stage-specific expectations, so they can pass
-            # that stage even though they cannot reproduce a live motion decision.
-            status = 'PASS' if actual == wanted else 'FAIL'
-            if coverage_issue and 'image' not in case:
-                status = 'INCONCLUSIVE'
-            result.update(status=status, actual_alerts=alerts, live_coverage_issue=coverage_issue,
-                          evaluated_input='image' if 'image' in case else 'clip',
-                          replay_settings=case.get('replay_settings'), motion_warmup_seconds=warmup,
-                          unexpected_alerts=list((actual - wanted).elements()),
-                          missed_alerts=list((wanted - actual).elements()))
-            expectation = ' or '.join(', '.join(option) or 'no alerts' for option in acceptable)
-            summary = f'expected {expectation}, replay {", ".join(actual.elements()) or "no alerts"}'
-            if coverage_issue:
-                summary += f'. {coverage_issue}'
+                    path = Path(directory) / ('fixture' + Path(fixture['blob']).suffix)
+                    download_fixture(fixtures_container, fixtures_sas, fixture, path)
+                if model is None:
+                    model = YOLO(str(ROOT / 'models/yolo11n.pt'))
+                frames = [replay_labeled_frame(path, label, model, predict_full_frame) for label in annotations]
+            counts = {key: sum(frame[key] for frame in frames)
+                      for key in ('expected', 'detected', 'matched', 'missed', 'extra')}
+            result.update(status='FAIL' if counts['missed'] or counts['extra'] else 'PASS',
+                          frames=frames, **counts)
+            summary = f"{counts['matched']} matched, {counts['missed']} missed, {counts['extra']} extra"
         except HTTPError as error:
             result.update(status='ERROR', error=f'Blob download returned HTTP {error.code}')
             summary = result['error']
         except URLError:
             result.update(status='ERROR', error='Could not reach Blob Storage')
             summary = result['error']
-        except (OSError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             result.update(status='ERROR', error=f'Replay or fixture verification failed ({type(error).__name__})')
             summary = result['error']
         print(f'{result["status"]}  {case["id"]}  {summary}', flush=True)

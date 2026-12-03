@@ -64,7 +64,7 @@ class ObjectClipTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_instant_area_alerts_on_first_sample_without_motion_and_rearms(self):
+    def test_instant_area_alerts_on_first_motion_sample_and_rearms(self):
         detector = MagicMock()
         frame = np.zeros((100, 100, 3), np.uint8)
         areas = [[.1, .1, .3, .3], [.6, .6, .3, .3]]
@@ -83,7 +83,7 @@ class ObjectClipTests(unittest.TestCase):
                     detector.take.return_value = (t, 100, [], frame, {
                         'instant_areas': areas, 'instant_people_by_area': people,
                         'captured_at': '2026-11-25T12:00:00+02:00'})
-                    checks = recorder.observe(frame, t, False, instant_areas=areas)
+                    checks = recorder.observe(frame, t, True, [(70,70,10,10)], instant_areas=areas)
                     self.assertEqual([event['scenario'] for event in checks[0][3]],
                                      ['instant_human'] if expected else [])
                     if expected:

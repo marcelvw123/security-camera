@@ -4,7 +4,6 @@ from unittest.mock import MagicMock
 import numpy as np
 from person_verifier import verify_scene_people
 from notification_scenarios import count_people, scenario_people
-from object_detection import verify_full_people
 
 
 def candidate(box, confidence=.8):
@@ -49,22 +48,5 @@ class PersonVerifierTests(unittest.TestCase):
         checked=verify_scene_people(model,frame,[candidate([50,50,90,130]),candidate([48,60,88,140],.7)])
         verified=[{**item,'box':item['verification_box']} for item in checked if item['verified']]
         self.assertEqual(count_people(verified),1)
-
-    def test_full_scene_verifier_can_confirm_a_missing_second_person(self):
-        frame = np.zeros((200, 200, 3), np.uint8)
-        model = MagicMock()
-        primary = candidate([50, 50, 70, 100])
-        model.names = {0: 'person'}
-        model.predict.return_value = [SimpleNamespace(boxes=SimpleNamespace(
-            xyxy=[[50, 50, 70, 100], [80, 50, 100, 100]], conf=[.8, .6], cls=[0, 0]))]
-        details = {}
-        verify_full_people(model, frame, [primary], details)
-        self.assertEqual(count_people(details['verified_full_people']), 2)
-        self.assertEqual(details['person_verification_source'], 'full_scene')
-        model.predict.assert_called_once()
-
-        details = {}
-        verify_full_people(model, frame, [candidate([130, 50, 150, 100])], details)
-        self.assertEqual(details['verified_full_people'], [])
 
 if __name__=='__main__':unittest.main()

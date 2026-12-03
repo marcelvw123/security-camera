@@ -74,7 +74,8 @@ class MotionCaptureTests(unittest.TestCase):
             self.assertGreaterEqual(recorder.observe.call_count, 25)
             self.assertTrue(all(call.args[2] for call in recorder.observe.call_args_list))
             self.assertIsInstance(recorder_class.call_args.args[5], core.MotionPreRoll)
-            self.assertEqual(recorder_class.call_args.args[5].seconds, core.MOTION_PREROLL_SECONDS)
+            self.assertEqual(recorder_class.call_args.args[5].seconds,
+                             max(core.MOTION_PREROLL_SECONDS, 9))
 
     def test_motion_clip_finalization_is_local_only(self):
         with patch.object(core, 'upload_clip_async') as upload, patch.object(core, 'log_trigger_step') as log:
