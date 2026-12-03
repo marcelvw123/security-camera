@@ -17,11 +17,17 @@ summary{cursor:pointer;font-weight:650} progress{width:100%;accent-color:#247a67
 .PASS{background:#dbf4e4;color:#125536}.FAIL,.ERROR{background:#fbe2dc;color:#842b1c}.INCONCLUSIVE{background:#fff0c9;color:#704909}
 .table{overflow-x:auto} table{width:100%;border-collapse:collapse;text-align:left} td,th{padding:12px 8px;border-bottom:1px solid #e0e8e2;vertical-align:top} th{font-size:.85rem;color:#465c54} td small{display:block;margin-top:5px;color:#465c54}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:16px;align-items:end}
-#labelCanvas[hidden]{display:none} #labelCanvas{width:100%;height:auto;display:block;touch-action:none;cursor:crosshair} #labelEditor[hidden]{display:none} #labelEditor{margin-top:12px} #labelBoxes li{margin:6px 0} #fixturePreview{margin:16px 0;padding:12px;background:#edf2ee;border-radius:8px} #fixtureMedia :is(img,video){display:block;max-width:100%;max-height:65vh;margin:auto}
+#labelCanvas[hidden]{display:none} #labelCanvas{width:100%;height:auto;display:block;touch-action:none;cursor:crosshair} #labelEditor[hidden]{display:none} #labelEditor{margin-top:12px} .label-stage{padding-top:36px}
+.label-image{position:relative}
+#labelTrash{position:absolute;inset:0;pointer-events:none}
+#labelTrash button{position:absolute;pointer-events:auto;display:grid;place-items:center;min-width:0;width:30px;height:30px;padding:0;background:#fff;color:#a51d2d;border:1px solid #a51d2d;border-radius:6px}
+#labelTrash button:hover,#labelTrash button:focus-visible{background:#ffe4e8}
+#labelTrash button span{font-size:17px;line-height:1} #fixturePreview{margin:16px 0;padding:12px;background:#edf2ee;border-radius:8px} #fixtureMedia :is(img,video){display:block;max-width:100%;max-height:65vh;margin:auto}
 form label{display:grid;gap:6px} .wide{grid-column:1/-1} #notice{min-height:1.25em} .actions{display:flex;gap:8px;flex-wrap:wrap}
+.prediction-canvas { display:block; max-width:100%; max-height:70vh; width:auto; height:auto; }
 </style>
 <main>
-<header><div><h1>Manifest Replay</h1><p id="manifest"></p></div><div class="actions"><button id="download" disabled>Download report</button><button id="refresh">Refresh cases</button><button id="run">Run suite</button></div></header>
+<header><div><h1>Manifest Replay</h1><p id="manifest"></p></div><div class="actions"><button id="download" disabled>Download report</button><button id="refresh">Refresh cases</button><label>Model <select id="replayModel"></select></label><button id="run">Run suite</button></div></header>
 <section aria-label="Run progress">
 <div class="toolbar"><strong id="phase">Loading suite…</strong><span id="count"></span></div>
 <progress id="progress" value="0" max="1" aria-label="Cases completed"></progress>
@@ -45,11 +51,13 @@ form label{display:grid;gap:6px} .wide{grid-column:1/-1} #notice{min-height:1.25
 </div>
 <section id="labelEditor" hidden aria-label="Label frame">
 <div class="toolbar"><h3 id="labelTitle"></h3><button id="labelClose">Close editor</button></div>
-<p>Choose an object class, then drag a box around each visible object.</p>
+<p>Drag on the image to draw a box. Tap a box to select it, drag inside to move it, or drag a corner to resize it.</p>
 <div class="actions"><label>Class <select id="labelClass"><option>person</option><option>car</option><option>motorcycle</option><option>bus</option><option>truck</option></select></label>
-<button id="labelSave" disabled>Save boxes</button><button id="labelEmpty" disabled>Save as no target objects</button></div>
-<canvas id="labelCanvas"></canvas><ul id="labelBoxes"></ul><p id="labelStatus" role="status"></p>
+<button id="labelSave" disabled>Save boxes</button><button id="labelEmpty" disabled>Save as no target objects</button>
+<button type="button" id="labelDeleteFrame" hidden>Delete clip frame</button></div>
+<div class="label-stage"><div class="label-image"><canvas id="labelCanvas"></canvas><div id="labelTrash"></div></div></div><p id="labelStatus" role="status"></p>
 </section>
+<p id="frameChange" role="status"></p>
 <div class="table"><table><thead><tr><th>Case</th><th>Reviewed frames</th><th>Detection result</th><th>Status</th></tr></thead><tbody id="cases"></tbody></table></div>
 </section>
 </main>
@@ -67,6 +75,12 @@ const point = event => {
   return [clamp((event.clientX - area.left) * canvas.width / area.width, canvas.width),
           clamp((event.clientY - area.top) * canvas.height / area.height, canvas.height)];
 };
+function boxCorners([left, top, right, bottom]) {
+  return [[left, top, 0, 1], [right, top, 2, 1], [left, bottom, 0, 3], [right, bottom, 2, 3]];
+}
+function handleRadius() {
+  return 11 * canvas.width / canvas.getBoundingClientRect().width;
+}
 function paintLabels(draft) {
   const editor = labeling;
   if (!editor?.ready) return;
@@ -76,22 +90,71 @@ function paintLabels(draft) {
   context.lineWidth = Math.max(2, canvas.width / 360);
   context.font = `${Math.max(16, canvas.width / 55)}px system-ui`;
   for (const item of [...editor.boxes, ...(draft ? [draft] : [])]) {
+    const selected = item === editor.selected;
+    context.strokeStyle = context.fillStyle = selected ? '#ffe066' : '#59ff9c';
     const [x1, y1, x2, y2] = item.box;
     context.strokeRect(x1, y1, x2 - x1, y2 - y1);
     context.fillText(item.class, x1 + 3, y1 + Math.max(16, canvas.width / 55));
+    if (selected) {
+      const radius = handleRadius() / 2;
+      for (const [x, y] of boxCorners(item.box)) {
+        context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+      }
+    }
   }
 }
+function positionTrashButtons() {
+  const editor = labeling;
+  if (!editor?.ready) return;
+  const {width, height} = canvas.getBoundingClientRect();
+  if (!width || !height) return;
+  const occupied = [];
+  Array.from($('labelTrash').children).forEach((button, index) => {
+    const [left, top, right] = editor.boxes[index].box;
+    const center = (left + right) / 2 * width / canvas.width;
+    const y = top * height / canvas.height - 34;
+    const maxX = Math.max(0, width - 30);
+    const preferred = Math.max(0, Math.min(maxX, center - 15));
+    let x = preferred;
+    for (let step = 1; step <= occupied.length * 2; step++) {
+      if (!occupied.some(([usedX, usedY]) => Math.abs(x - usedX) < 30 && Math.abs(y - usedY) < 30)) break;
+      const direction = step % 2 ? 1 : -1;
+      x = Math.max(0, Math.min(maxX, preferred + direction * Math.ceil(step / 2) * 32));
+    }
+    occupied.push([x, y]);
+    button.style.left = x + 'px';
+    button.style.top = y + 'px';
+    button.style.zIndex = editor.boxes[index] === editor.selected ? '1' : '0';
+  });
+}
+new ResizeObserver(positionTrashButtons).observe(canvas);
 function updateLabels() {
   paintLabels();
-  $('labelBoxes').replaceChildren(...labeling.boxes.map((item, index) => {
-    const row = document.createElement('li');
-    row.textContent = item.class + ' ';
+  const editor = labeling;
+  $('labelTrash').replaceChildren(...(editor.ready ? editor.boxes : []).map((item, index) => {
     const button = document.createElement('button');
-    button.textContent = 'Remove box';
-    button.onclick = () => { labeling.boxes.splice(index, 1); updateLabels(); };
-    row.append(button);
-    return row;
+    button.type = 'button';
+    const name = 'Remove ' + item.class + ' box ' + (index + 1);
+    button.setAttribute('aria-label', name);
+    button.title = name;
+    button.disabled = Boolean(editor.saving);
+    const icon = document.createElement('span');
+    icon.textContent = '🗑';
+    icon.setAttribute('aria-hidden', 'true');
+    button.append(icon);
+    button.onclick = () => {
+      if (editor !== labeling || editor.saving || editor.pointer != null) return;
+      if (editor.selected === item) editor.selected = null;
+      editor.boxes.splice(index, 1);
+      updateLabels();
+      const next = $('labelTrash').children[Math.min(index, editor.boxes.length - 1)];
+      (next || $('labelEmpty')).focus();
+    };
+    return button;
   }));
+  positionTrashButtons();
+  $('labelDeleteFrame').hidden = !labeling.canDelete;
+  $('labelDeleteFrame').disabled = Boolean(labeling.saving);
   $('labelSave').disabled = !labeling.ready || !labeling.boxes.length || labeling.saving;
   $('labelEmpty').disabled = !labeling.ready || Boolean(labeling.boxes.length) || labeling.saving;
 }
@@ -100,7 +163,7 @@ function openLabels(test, offset = null) {
   if (offset === null && test.clip) return;
   const annotation = offset === null ? test.training_annotation :
     test.training_frames?.find(frame => frame.offset_ms === offset);
-  const editor = {id:test.id, offset, ready:false, image:new Image(), boxes:structuredClone(annotation?.objects || [])};
+  const editor = {id:test.id, offset, canDelete:offset !== null && Boolean(annotation), ready:false, image:new Image(), boxes:structuredClone(annotation?.objects || [])};
   labeling = editor;
   $('labelTitle').textContent = 'Label frame · ' + test.id + (offset === null ? '' : ` · ${(offset / 1000).toFixed(3)}s`);
   $('labelStatus').textContent = 'Loading original frame…';
@@ -120,25 +183,79 @@ function openLabels(test, offset = null) {
   editor.image.src = fixtureBase + encodeURIComponent(test.id) + (offset === null ? '' : `/frame?offset_ms=${offset}`);
   $('labelEditor').scrollIntoView({block:'nearest'});
 }
-function drawBox(event) {
-  const [x1, y1] = labeling.start, [x2, y2] = point(event);
-  return {class:$('labelClass').value, box:[Math.min(x1,x2),Math.min(y1,y2),Math.max(x1,x2),Math.max(y1,y2)]};
+function boxGesture(editor, position) {
+  const [x, y] = position;
+  const selected = editor.selected;
+  if (selected) {
+    const corner = boxCorners(selected.box).find(([cx, cy]) =>
+      Math.abs(cx - x) <= handleRadius() && Math.abs(cy - y) <= handleRadius());
+    if (corner) return {item:selected, original:[...selected.box], corner};
+  }
+  const hit = [...editor.boxes].reverse().find(({box:[left, top, right, bottom]}) =>
+    x >= left && x <= right && y >= top && y <= bottom);
+  return hit ? {item:hit, original:[...hit.box]} : {};
+}
+function draftBox(editor, [x, y]) {
+  const [startX, startY] = editor.start;
+  return {class:$('labelClass').value,
+    box:[Math.min(startX,x), Math.min(startY,y), Math.max(startX,x), Math.max(startY,y)]};
+}
+function moveOrResize(editor, [x, y]) {
+  const {item, original, corner} = editor.gesture;
+  const [left, top, right, bottom] = original;
+  const [startX, startY] = editor.start;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  if (corner) {
+    const [cx, cy, ix, iy] = corner, box = [...original];
+    box[ix] = clamp(cx + x - startX, ix === 0 ? 0 : left + 2, ix === 0 ? right - 2 : canvas.width);
+    box[iy] = clamp(cy + y - startY, iy === 1 ? 0 : top + 2, iy === 1 ? bottom - 2 : canvas.height);
+    item.box = box;
+  } else {
+    const dx = clamp(x - startX, -left, canvas.width - right);
+    const dy = clamp(y - startY, -top, canvas.height - bottom);
+    item.box = [left + dx, top + dy, right + dx, bottom + dy];
+  }
 }
 canvas.onpointerdown = event => {
-  if (!labeling?.ready || labeling.saving || labeling.pointer != null || event.button !== 0) return;
-  labeling.start = point(event);
-  labeling.pointer = event.pointerId;
+  const editor = labeling;
+  if (!editor?.ready || editor.saving || editor.pointer != null || event.button !== 0) return;
+  editor.start = point(event);
+  editor.gesture = boxGesture(editor, editor.start);
+  editor.selected = editor.gesture.item || null;
+  editor.pointer = event.pointerId;
   canvas.setPointerCapture(event.pointerId);
-};
-canvas.onpointermove = event => { if (labeling?.pointer === event.pointerId) paintLabels(drawBox(event)); };
-canvas.onpointerup = event => {
-  if (labeling?.pointer !== event.pointerId) return;
-  const item = drawBox(event);
-  labeling.pointer = null;
-  if (item.box[2] - item.box[0] >= 2 && item.box[3] - item.box[1] >= 2) labeling.boxes.push(item);
   updateLabels();
 };
-canvas.onpointercancel = () => { if (labeling) { labeling.pointer = null; paintLabels(); } };
+canvas.onpointermove = event => {
+  const editor = labeling;
+  if (editor?.pointer !== event.pointerId) return;
+  if (editor.gesture.item) {
+    moveOrResize(editor, point(event));
+    paintLabels();
+    positionTrashButtons();
+  } else paintLabels(draftBox(editor, point(event)));
+};
+canvas.onpointerup = event => {
+  const editor = labeling;
+  if (editor?.pointer !== event.pointerId) return;
+  if (editor.gesture.item) moveOrResize(editor, point(event));
+  else {
+    const item = draftBox(editor, point(event));
+    if (item.box[2] - item.box[0] >= 2 && item.box[3] - item.box[1] >= 2) {
+      editor.boxes.push(item);
+      editor.selected = item;
+    }
+  }
+  editor.pointer = null;
+  updateLabels();
+};
+canvas.onpointercancel = event => {
+  const editor = labeling;
+  if (editor?.pointer !== event.pointerId) return;
+  if (editor.gesture.item) editor.gesture.item.box = editor.gesture.original;
+  editor.pointer = null;
+  updateLabels();
+};
 $('labelClose').onclick = () => { labeling = null; $('labelEditor').hidden = true; };
 async function saveLabels(status) {
   const editor = labeling;
@@ -161,6 +278,28 @@ async function saveLabels(status) {
 }
 $('labelSave').onclick = () => saveLabels('reviewed_objects');
 $('labelEmpty').onclick = () => saveLabels('reviewed_empty');
+$('labelDeleteFrame').onclick = async () => {
+  const editor = labeling;
+  if (!editor?.canDelete || editor.saving) return;
+  const timestamp = (editor.offset / 1000).toFixed(3);
+  if (!window.confirm(`Delete the labeled replay frame at ${timestamp}s from this clip?`)) return;
+  editor.saving = true;
+  updateLabels();
+  try {
+    const response = await fetch(fixtureBase + encodeURIComponent(editor.id) + '/labels/' + editor.offset, {
+      method:'DELETE', headers:{'X-Replay-Action':'delete-frame'}
+    });
+    if (!response.ok) throw Error('Could not delete the clip frame (HTTP ' + response.status + ').');
+    if (labeling === editor) $('labelClose').click();
+    $('frameChange').textContent = `Deleted the clip frame at ${timestamp}s.`;
+    await refresh(true);
+  } catch (error) {
+    if (labeling === editor) $('labelStatus').textContent = error.message;
+  } finally {
+    editor.saving = false;
+    if (labeling === editor) updateLabels();
+  }
+};
 function openFixture(test) {
   const image = Boolean(test.image);
   const url = fixtureBase + encodeURIComponent(test.id);
@@ -189,21 +328,99 @@ function openFixture(test) {
   media.src = url;
   $('fixturePreview').scrollIntoView({block:'nearest'});
 }
+function openPredictions(test, frame) {
+  const timestamp = frame.offset_ms == null ? '' : ` · ${(frame.offset_ms / 1000).toFixed(3)}s`;
+  const url = fixtureBase + encodeURIComponent(test.id) +
+    (frame.offset_ms == null ? '' : `/frame?offset_ms=${frame.offset_ms}`);
+  const image = new Image();
+  const overlay = document.createElement('canvas');
+  overlay.className = 'prediction-canvas';
+  overlay.setAttribute('aria-label', 'Replay frame with predicted object boxes');
+  const list = document.createElement('ol');
+  const status = $('fixtureStatus');
+  $('fixtureName').textContent = test.id + timestamp + ' · Detector predictions';
+  $('fixtureOpen').href = url;
+  $('fixtureMedia').replaceChildren(overlay, list);
+  const predictions = frame.predictions;
+  status.textContent = predictions.length ? 'Loading frame…' : 'No objects detected.';
+  predictions.forEach(({label, confidence}) => {
+    const item = document.createElement('li');
+    item.textContent = `${label} · ${(confidence * 100).toFixed(1)}% confidence`;
+    list.append(item);
+  });
+  image.onload = () => {
+    if (!overlay.isConnected) return;
+    overlay.width = image.naturalWidth;
+    overlay.height = image.naturalHeight;
+    const drawing = overlay.getContext('2d');
+    drawing.drawImage(image, 0, 0);
+    const textSize = Math.max(12, overlay.width / 45);
+    drawing.font = `bold ${textSize}px sans-serif`;
+    drawing.lineWidth = Math.max(2, overlay.width / 400);
+    drawing.strokeStyle = '#72f5ff';
+    predictions.forEach(({box: [x, y, right, bottom]}, index) => {
+      drawing.strokeRect(x, y, right - x, bottom - y);
+      const marker = String(index + 1);
+      const markerTop = Math.max(0, y - textSize - 4);
+      drawing.fillStyle = '#72f5ff';
+      drawing.fillRect(x, markerTop, drawing.measureText(marker).width + 8, textSize + 4);
+      drawing.fillStyle = '#101a23';
+      drawing.fillText(marker, x + 4, markerTop + textSize);
+    });
+    if (predictions.length) status.textContent = '';
+  };
+  image.onerror = () => {
+    if (overlay.isConnected) status.textContent = 'Could not load the original frame.';
+  };
+  $('fixturePreview').hidden = false;
+  image.src = url;
+  $('fixturePreview').scrollIntoView({block:'nearest'});
+}
 $('fixtureClose').onclick = () => {
   $('fixtureMedia').replaceChildren();
   $('fixturePreview').hidden = true;
 };
+async function deleteScenario(test) {
+  if (pendingAction || !window.confirm(`Delete replay scenario "${test.id}" and its labels?`)) return;
+  pendingAction = true;
+  $('run-error').textContent = '';
+  render(current);
+  try {
+    const response = await fetch(fixtureBase + encodeURIComponent(test.id), {
+      method: 'DELETE',
+      headers: {'X-Replay-Action': 'delete'}
+    });
+    if (!response.ok) throw new Error(`Could not delete the replay scenario (HTTP ${response.status}).`);
+    current.cases = current.cases.filter(entry => entry.id !== test.id);
+    await refresh(true);
+  } catch (error) {
+    $('run-error').textContent = error.message;
+  } finally {
+    pendingAction = false;
+    render(current);
+  }
+}
+
 function render(data) {
   current = data;
   $('manifest').textContent = data.manifest;
   const results = Object.values(data.results), running = data.phase === 'running';
+  const select = $('replayModel');
+  const before = select.value;
+  const models = data.models || {};
+  if (JSON.stringify(Object.keys(models)) !== JSON.stringify(Array.from(select.options, option => option.value))) {
+    select.replaceChildren(...Object.entries(models).map(([id, title]) => new Option(title, id)));
+    select.value = Object.hasOwn(models, before) ? before : data.run_model || data.default_model;
+  }
+  select.disabled = running || pendingAction;
   $('phase').textContent = {running:'Replay running', idle:'Ready to replay', complete:'Replay complete', error:'Replay stopped'}[data.phase];
-  $('message').textContent = data.load_error || data.message;
+  $('message').textContent = data.load_error || [models[data.run_model], data.message].filter(Boolean).join(' · ');
   const total = data.run_count ?? data.cases.length;
   $('count').textContent = `${results.length} / ${total} cases completed`;
   $('progress').max = total;
   $('progress').value = results.length;
-  $('run').disabled = $('save').disabled = running || pendingAction;
+  $('save').disabled = running || pendingAction;
+  $('run').disabled = running || pendingAction || !select.value;
   $('download').disabled = data.phase !== 'complete';
   $('totals').replaceChildren(...statuses.map(status => {
     const badge = document.createElement('span');
@@ -220,6 +437,12 @@ function render(data) {
     const media = document.createElement('small');
     media.textContent = (test.image ? 'Image' : 'Clip') + (test.camera_channel ? ' · Channel ' + test.camera_channel : '');
     caseCell.append(media);
+    const runCase = document.createElement('button');
+    runCase.type = 'button';
+    runCase.textContent = 'Run case';
+    runCase.disabled = running || pendingAction || !select.value;
+    runCase.onclick = () => startReplay(test.id);
+    caseCell.append(runCase);
     if (fixtureBase && (test.image || test.clip)?.blob) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -235,11 +458,29 @@ function render(data) {
       } else {
         for (const frame of test.training_frames || []) {
           const label = document.createElement('button');
-          label.textContent = `Edit ${(frame.offset_ms / 1000).toFixed(3)}s`;
+          const timestamp = (frame.offset_ms / 1000).toFixed(3) + 's';
+          label.textContent = 'Edit ' + timestamp;
           label.onclick = () => openLabels(test, frame.offset_ms);
-          caseCell.append(label);
+          const link = document.createElement('a');
+          link.href = fixtureBase + encodeURIComponent(test.id) + '/frame?' +
+            new URLSearchParams({offset_ms: frame.offset_ms});
+          link.textContent = 'Open frame at ' + timestamp;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          const actions = document.createElement('div');
+          actions.className = 'actions';
+          actions.append(label, link);
+          caseCell.append(actions);
         }
       }
+    }
+    if (fixtureBase && (test.image || test.clip)?.blob) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Delete scenario';
+      remove.disabled = running || pendingAction;
+      remove.onclick = () => deleteScenario(test);
+      caseCell.append(remove);
     }
     if (test.review?.notes) {
       const notes = document.createElement('small');
@@ -248,8 +489,21 @@ function render(data) {
     }
     const labels = test.image ? (test.training_annotation ? 1 : 0) : (test.training_frames?.length || 0);
     row.insertCell().textContent = labels ? String(labels) : 'Unreviewed';
-    row.insertCell().textContent = result?.frames
+    const resultsCell = row.insertCell();
+    resultsCell.textContent = result?.frames
       ? `${result.matched} matched · ${result.missed} missed · ${result.extra} extra` : '—';
+    if (fixtureBase && (test.image || test.clip)?.blob) {
+      for (const frame of result?.frames || []) {
+        if (!Array.isArray(frame.predictions) || (test.clip &&
+            !test.training_frames?.some(item => item.offset_ms === frame.offset_ms))) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = frame.offset_ms == null ? 'View predictions'
+          : `View predictions at ${(frame.offset_ms / 1000).toFixed(3)}s`;
+        button.onclick = () => openPredictions(test, frame);
+        resultsCell.append(document.createElement('br'), button);
+      }
+    }
     const statusCell = row.insertCell(), badge = document.createElement('span');
     badge.className = 'badge ' + (statuses.includes(status) ? status : '');
     badge.textContent = status;
@@ -282,13 +536,15 @@ async function submit(url, body) {
 }
 $('refresh').onclick = () => refresh(true);
 $('filter').onchange = () => { if (current) render(current); };
-for (const [id, url] of [['run','/api/replay']]) {
-  $(id).onclick = async () => {
-    $('run-error').textContent = '';
-    try { await submit(url); }
-    catch (error) { $('run-error').textContent = error.message; }
-  };
+async function startReplay(caseId) {
+  if (pendingAction || !$('replayModel').value) return;
+  $('run-error').textContent = '';
+  const query = new URLSearchParams({model: $('replayModel').value});
+  if (caseId !== undefined) query.set('case', caseId);
+  try { await submit('/api/replay?' + query); }
+  catch (error) { $('run-error').textContent = error.message; }
 }
+$('run').onclick = () => startReplay();
 $('upload').onsubmit = async event => {
   event.preventDefault();
   const data = new FormData(event.currentTarget), file = data.get('media');
@@ -303,7 +559,7 @@ $('upload').onsubmit = async event => {
 $('download').onclick = () => {
   const cases = Object.values(current.results);
   const totals = Object.fromEntries(statuses.map(status => [status, cases.filter(test => test.status === status).length]));
-  const url = URL.createObjectURL(new Blob([JSON.stringify({cases,totals}, null, 2)], {type:'application/json'}));
+  const url = URL.createObjectURL(new Blob([JSON.stringify({model: current.run_model, cases, totals}, null, 2)], {type:'application/json'}));
   const link = document.createElement('a');
   link.href = url; link.download = 'replay-report.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);

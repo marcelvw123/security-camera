@@ -103,17 +103,17 @@ class SharedObjectDetector:
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
-    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None):
+    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, *, excluded_areas=()):
         if not motion_boxes:
             return
         return self._enqueue(camera, frame, timestamp, motion_boxes,
-                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
+                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas, excluded_areas)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
         return self._enqueue(camera, frame, timestamp, None, captured_at, 'scene', instant_areas)
 
-    def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas):
+    def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas, excluded_areas=()):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
@@ -123,7 +123,7 @@ class SharedObjectDetector:
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
                                     list(motion_boxes or []), captured_at, mode, instant_areas,
-                                    uuid.uuid4().hex, time.monotonic())
+                                    uuid.uuid4().hex, time.monotonic(), tuple(excluded_areas))
             self.condition.notify()
             return True
 
@@ -195,24 +195,27 @@ class SharedObjectDetector:
             import torch
             from ultralytics import YOLO
             torch.set_num_threads(2)
-            if not self.model_path.is_file():
-                raise FileNotFoundError('Object model file not found')
+            is_yolo26s_ncnn = self.model_path.name == 'yolo26s_ncnn_model' and self.model_path.is_dir()
+            if not (self.model_path.is_file() or is_yolo26s_ncnn):
+                raise FileNotFoundError('Object model file or NCNN export not found')
             from analyzed_frames import AnalyzedFrames
             archive = (AnalyzedFrames(Path.home() / 'SecurityCamera' / 'analyzed_frames')
                        if self.archive_frames else None)
-            model = YOLO(str(self.model_path))
+            model = YOLO(str(self.model_path), task='detect')
+            model.live_yolo26s_trial = is_yolo26s_ncnn
+            logging.info("Live object detector loaded model=%s", self.model_path.name)
             self.status = 'ready'
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
                     camera, sample = self.pending.popitem(last=False)
-                    frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _ = sample
+                    frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _, excluded_areas = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
                     self.processing_sample = (frame_id, frame)
                 try:
                     detections, crop_result = process_detector_sample(
-                        model, frame, mode, regions, captured_at, instant_areas)
+                        model, frame, mode, regions, captured_at, instant_areas, excluded_areas)
                 except Exception:
                     logging.exception('Motion-gated detection failed for %s', camera)
                     detections, crop_result = [], {'motion_regions': regions,
@@ -244,17 +247,20 @@ class SharedObjectDetector:
 
 
 def predict_full_frame(model, frame):
+    if getattr(model, 'live_yolo26s_trial', False) is True:
+        from replay_object_checks import predict_yolo26s_replay
+        return predict_yolo26s_replay(model, frame)
     scene = model.predict(frame, classes=[0, 2, 3, 5, 7], conf=.35,
                           imgsz=960, device='cpu', verbose=False)[0]
     return [{'label': model.names[int(cls)], 'box': [float(v) for v in box], 'confidence': float(conf)}
             for box, conf, cls in zip(scene.boxes.xyxy, scene.boxes.conf, scene.boxes.cls)]
 
 
-def process_detector_sample(model, frame, mode, regions, captured_at, instant_areas):
+def process_detector_sample(model, frame, mode, regions, captured_at, instant_areas, excluded_areas=()):
     if mode == 'scene':
         detections, crop_result = process_scene_frame(model, frame, captured_at)
     elif regions:
-        detections, crop_result = process_motion_frame(model, frame, regions)
+        detections, crop_result = process_motion_frame(model, frame, regions, excluded_areas)
     else:
         return [], {}
     if instant_areas:
@@ -281,9 +287,21 @@ def process_scene_frame(model, frame, captured_at):
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
 
-def process_motion_frame(model, frame, regions):
+def detection_center_excluded(box, frame_shape, excluded_areas):
+    height, width = frame_shape[:2]
+    left, top, right, bottom = box
+    center_x = (left + right) / (2 * width)
+    center_y = (top + bottom) / (2 * height)
+    return any(x <= center_x < x + w and y <= center_y < y + h
+               for x, y, w, h in excluded_areas)
+
+
+def process_motion_frame(model, frame, regions, excluded_areas=()):
     """Scan the full frame once after camera motion triggers submission."""
     full = predict_full_frame(model, frame)
+    if excluded_areas:
+        full = [item for item in full
+                if not detection_center_excluded(item['box'], frame.shape, excluded_areas)]
     details = {'motion_regions': regions, 'full_frame_detections': full,
                'combined': full, 'full_frame_ran': True}
     return [(item['label'], item['box'], item['confidence']) for item in full], details
@@ -487,20 +505,22 @@ class ObjectClipRecorder:
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True):
+    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=()):
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
         configured = {tuple(area) for area in instant_areas or []}
         self.last_instant_person = {area: last for area, last in self.last_instant_person.items() if area in configured}
+        exclusion_options = {'excluded_areas': excluded_areas} if excluded_areas else {}
         if motion_boxes and instant_areas and submit_instant:
             self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
-                                 captured_at=captured_at, instant_areas=instant_areas)
+                                 captured_at=captured_at, instant_areas=instant_areas, **exclusion_options)
         elif motion_boxes:
             if captured_at is None:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair)
+                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair, **exclusion_options)
             else:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair, captured_at=captured_at)
+                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
+                                     captured_at=captured_at, **exclusion_options)
         result = self.detector.take(self.camera)
         found = []
         checked = []
@@ -558,7 +578,12 @@ class ObjectClipRecorder:
                              self.camera, event['label'], event['reason'])
             checked.append((timestamp, labels, evidence, events, decisions, 'full', [], crop_result))
         has_alert = any(check[3] for check in checked)
-        exact_trigger = (timestamp, captured) if has_alert and captured is not None and self.send_alerts else None
+        exact_trigger = None
+        if has_alert and captured is not None and self.send_alerts:
+            import cv2
+            trigger_frame = captured if captured.shape == frame.shape else cv2.resize(
+                captured, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+            exact_trigger = (timestamp, trigger_frame)
         if has_alert and not found:
             found.append('person')
         if exact_trigger is not None and self.writer is not None:

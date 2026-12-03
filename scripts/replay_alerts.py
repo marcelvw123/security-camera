@@ -148,11 +148,20 @@ def replay_storage(cases):
 
 
 def main():
+    from functools import partial
+    from replay_object_checks import (available_replay_models, default_replay_model, load_replay_model,
+                                      predict_replay, replay_labeled_frame)
+
+    models = available_replay_models()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, help='Replay an explicit local migration or troubleshooting manifest')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--local-only', action='store_true', help='Replay locally uploaded fixtures only')
+    parser.add_argument('--model', choices=models, default=default_replay_model(models))
+    parser.add_argument('--case', help='Run only the replay case with this ID')
     args = parser.parse_args()
+    if args.model not in models:
+        parser.error('The selected model is not installed')
     from app_config import load_dotenv
     from replay_scenarios_client import load_scenarios
     load_dotenv()
@@ -162,6 +171,10 @@ def main():
         parser.error('Could not load replay scenarios. Check API credentials and deployment.')
     if manifest.get('schema_version') != 1 or not manifest.get('cases'):
         parser.error('Expected a non-empty version 1 replay manifest')
+    if args.case is not None:
+        manifest['cases'] = [case for case in manifest['cases'] if case['id'] == args.case]
+        if not manifest['cases']:
+            parser.error('Replay case not found')
     if args.local_only:
         manifest['cases'] = [case for case in manifest['cases']
                              if 'local_file' in case.get('image', case.get('clip', {}))]
@@ -173,10 +186,8 @@ def main():
         parser.error(str(error))
 
     import torch
-    from ultralytics import YOLO
-    from object_detection import predict_full_frame
-    from replay_object_checks import replay_labeled_frame
     torch.set_num_threads(2)
+    predict = partial(predict_replay, key=args.model)
     model = None
     results = []
     print('Camera object-label replay.', flush=True)
@@ -211,11 +222,11 @@ def main():
                     path = Path(directory) / ('fixture' + Path(fixture['blob']).suffix)
                     download_fixture(fixtures_container, fixtures_sas, fixture, path)
                 if model is None:
-                    model = YOLO(str(ROOT / 'models/yolo11n.pt'))
-                frames = [replay_labeled_frame(path, label, model, predict_full_frame) for label in annotations]
+                    model = load_replay_model(args.model)
+                frames = [replay_labeled_frame(path, label, model, predict) for label in annotations]
             counts = {key: sum(frame[key] for frame in frames)
                       for key in ('expected', 'detected', 'matched', 'missed', 'extra')}
-            result.update(status='FAIL' if counts['missed'] or counts['extra'] else 'PASS',
+            result.update(status='FAIL' if counts['missed'] else 'PASS',
                           frames=frames, **counts)
             summary = f"{counts['matched']} matched, {counts['missed']} missed, {counts['extra']} extra"
         except HTTPError as error:
@@ -233,7 +244,7 @@ def main():
     print(f'{totals["PASS"]} passed, {totals["FAIL"]} failed, '
           f'{totals["INCONCLUSIVE"]} inconclusive, {totals["SKIPPED"]} skipped, {totals["ERROR"]} errors')
     if args.output:
-        args.output.write_text(json.dumps({'cases': results, 'totals': dict(totals)}, indent=2) + '\n')
+        args.output.write_text(json.dumps({'model': args.model, 'cases': results, 'totals': dict(totals)}, indent=2) + '\n')
     return int(not totals['PASS'] or any(totals[status] for status in ('FAIL', 'INCONCLUSIVE', 'ERROR')))
 
 

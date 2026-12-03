@@ -175,10 +175,12 @@ MEDIA_FOLDERS = {
     },
 }
 
+load_dotenv()
 OBJECT_DETECTOR = None
 if os.getenv("OBJECT_DETECTION_ENABLED", "false").lower() in ("1", "true", "yes", "on"):
     from object_detection import SharedObjectDetector
-    OBJECT_DETECTOR = SharedObjectDetector(Path(__file__).resolve().parent / 'models' / 'yolo11n.pt', interval=.5)
+    model_path = os.getenv('OBJECT_MODEL_PATH', 'models/yolo11n.pt').strip() or 'models/yolo11n.pt'
+    OBJECT_DETECTOR = SharedObjectDetector(Path(__file__).resolve().parent / model_path, interval=.5)
 
 
 @dataclass
@@ -420,6 +422,7 @@ def preview_frame_callback(worker):
 
 
 def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None, motion_algorithm="difference", verification_code=None):
+    sampler = None
     try:
         if stream.rtsp_url:
             stream_url = stream.rtsp_url
@@ -436,6 +439,14 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
                 stream.channel,
             )
 
+        if OBJECT_DETECTOR is not None and verification_code:
+            from main_stream_frames import MainStreamFrames, paired_main_stream
+            selected = {value.strip() for value in os.getenv("OBJECT_MAIN_STREAM_CHANNELS", "").split(",")}
+            main_url = paired_main_stream(stream_url, selected)
+            if main_url:
+                from hikvision_capture import HikvisionCapture
+                sampler = MainStreamFrames(
+                    lambda: HikvisionCapture(main_url, verification_code, sample_fps=2), worker.label)
         worker.status = "running"
         run_detection(
             stream_url,
@@ -457,12 +468,15 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
             motion_recording_started=worker.note_motion_recording,
+            object_main_stream=sampler,
             capture_factory=(lambda url: __import__("hikvision_capture").HikvisionCapture(url, verification_code)) if verification_code else None,
         )
     except Exception as exc:
         logging.exception("Browser stream failed: %s", worker.label)
         worker.status = f"error: {exc}"
     finally:
+        if sampler is not None:
+            sampler.stop()
         worker.stop_event.set()
         with worker.condition:
             worker.condition.notify_all()
@@ -879,7 +893,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_clip_test(parsed)
         if parsed.path == "/api/analyzed-frame/replay":
             from replay_frame_transfer import FRAME_NAME, transfer_frame
-            from urllib.error import HTTPError
+            from urllib.error import HTTPError, URLError
             payload = self.read_json()
             if not isinstance(payload, dict):
                 return self.send_json({"error": "Invalid replay request"}, HTTPStatus.BAD_REQUEST)
@@ -901,6 +915,11 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 reason = ("The cloud API rejected the device credentials" if error.code == 403
                           else f"The cloud API could not save the case (HTTP {error.code}).")
                 return self.send_json({"error": reason}, HTTPStatus.BAD_GATEWAY)
+            except (TimeoutError, URLError) as error:
+                if isinstance(getattr(error, "reason", error), TimeoutError):
+                    return self.send_json({"error": "The cloud save timed out. Try saving this frame again."},
+                                          HTTPStatus.GATEWAY_TIMEOUT)
+                return self.send_json({"error": "Could not reach the cloud replay API"}, HTTPStatus.BAD_GATEWAY)
             except OSError:
                 return self.send_json({"error": "Could not reach the cloud replay API"}, HTTPStatus.BAD_GATEWAY)
             return self.send_json({"status": status})
@@ -1724,6 +1743,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="refreshClipsButton" class="secondary">Refresh</button>
         </div>
         <div id="mediaTabs" class="media-tabs"></div>
+        <p id="frameReplayNotice" role="status" hidden></p>
         <dialog id="frameReplayDialog">
           <form id="frameReplayForm">
             <h2>Save to replay manifest</h2>
@@ -2063,11 +2083,12 @@ INDEX_HTML = r"""<!doctype html>
       return escapeHtml(value);
     }
 
-    async function jsonFetch(url, payload) {
+    async function jsonFetch(url, payload, signal) {
       const response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal,
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || response.statusText);
@@ -2614,28 +2635,42 @@ INDEX_HTML = r"""<!doctype html>
     }
 
     let selectedReplayFrame = null;
-    $("frameReplayClose").addEventListener("click", () => $("frameReplayDialog").close());
+    const frameReplayDialog = $("frameReplayDialog");
+    const frameReplaySave = $("frameReplaySave");
+    const frameReplayClose = $("frameReplayClose");
+    const frameReplayNotice = $("frameReplayNotice");
+    frameReplayClose.addEventListener("click", () => frameReplayDialog.close());
+    frameReplayDialog.addEventListener("cancel", (event) => {
+      if (frameReplaySave.disabled) event.preventDefault();
+    });
     $("frameReplayForm").addEventListener("submit", async (event) => {
       event.preventDefault();
-      const save = $("frameReplaySave");
-      save.disabled = true;
+      if (frameReplaySave.disabled) return;
+      frameReplaySave.disabled = frameReplayClose.disabled = true;
       $("frameReplayStatus").textContent = "Saving to the shared replay suite…";
       try {
         const result = await jsonFetch("/api/analyzed-frame/replay", {
           filename: selectedReplayFrame, recorded_at: $("frameReplayTime").value,
-        });
-        $("frameReplayStatus").textContent = result.status === "already_saved"
+        }, AbortSignal.timeout(25000));
+        frameReplayNotice.hidden = false;
+        frameReplayNotice.textContent = result.status === "already_saved"
           ? "This frame is already in the shared replay suite."
           : "Saved to the shared replay suite.";
+        frameReplayDialog.close();
       } catch (error) {
-        $("frameReplayStatus").textContent = error.message;
-        save.disabled = false;
+        $("frameReplayStatus").textContent = error.name === "TimeoutError"
+          ? "The save timed out. Try saving this frame again."
+          : error.message;
+      } finally {
+        frameReplaySave.disabled = frameReplayClose.disabled = false;
       }
     });
     $("clipList").addEventListener("click", async (event) => {
       const frame = event.target.closest("[data-replay-frame]");
       if (frame) {
         selectedReplayFrame = frame.dataset.replayFrame;
+        frameReplayNotice.hidden = true;
+        frameReplayNotice.textContent = "";
         $("frameReplayForm").reset();
         $("frameReplayName").textContent = selectedReplayFrame;
         $("frameReplayStatus").textContent = "";

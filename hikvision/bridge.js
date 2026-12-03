@@ -14,7 +14,13 @@ input.once('line',line=>{
  client=new RtspClient(cfg.url,{timeout:10000});
  client.on('sdp',d=>{
   if(!/^a=rtpmap:\d+\s+H264\/90000/im.test(d.raw)){console.error('Encrypted camera requires an H.264 stream');stop();return;}
-  decoder=spawn('ffmpeg',['-hide_banner','-loglevel','error','-f','h264','-i','pipe:0','-an','-c:v','mjpeg','-q:v','5','-f','image2pipe','pipe:1'],{stdio:['pipe','pipe','ignore']});
+  const sampleFps = Number(cfg.sample_fps);
+  const sampling = Number.isInteger(sampleFps) && sampleFps > 0 && sampleFps <= 5;
+  const decoderArgs = ['-hide_banner','-loglevel','error',
+    ...(sampling ? ['-threads','1'] : []), '-f','h264','-i','pipe:0','-an',
+    ...(sampling ? ['-vf', `fps=${sampleFps}`, '-threads','1'] : []),
+    '-c:v','mjpeg','-q:v','5','-f','image2pipe','pipe:1'];
+  decoder=spawn('ffmpeg',decoderArgs,{stdio:['pipe','pipe','ignore']});
   decoder.on('error',()=>{console.error('Camera decoder unavailable');stop();}); decoder.on('close',()=>{stop();process.exitCode=1;});
   decoder.stdin.on('error',stop); decoder.stdout.pipe(process.stdout);
   for(const nal of [d.sps,d.pps]) if(nal) decoder.stdin.write(Buffer.concat([Buffer.from([0,0,0,1]),nal]));

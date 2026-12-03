@@ -22,3 +22,5 @@ LAN access uses HTTP. Use it on trusted Wi-Fi and avoid forwarding the port on y
 Set `REPLAY_SCENARIOS_API_URL` and `REPLAY_SCENARIOS_TOKEN` in the admin server environment. The built-in suite uses the Python environment at `../.venv/bin/python`. Set `ADMIN_REPLAY_ROOT` and `ADMIN_REPLAY_PYTHON` for a separate checkout or interpreter.
 
 Open **Replay suite** to view fixtures and run object checks. Use **Label frame** on an image, or **Play clip → Label this frame** to label selected timestamps. In the archive viewer, **Add to replay suite** copies the selected fixture to the private Azure training container and saves its case via the API. The replay process needs read access to `camera-replay-fixtures` through the replay settings in the camera checkout.
+
+The Replay Runner lists the supported model files found under the camera project’s `models/` directory. Install `ncnn` in the replay Python environment to run the YOLO26s NCNN export. Use **Run case** for a single fixture or **Run suite** for the full set. Results keep extra detections visible and fail a case when a labeled object is missed at 30% box overlap.

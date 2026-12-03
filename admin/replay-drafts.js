@@ -107,24 +107,25 @@ export function replayManifestStore(filename) {
 }
 
 export function replayScenarioApi(base, token) {
- async function request(id, entry) {
+ async function request(id, method, entry) {
   if (!base || !token) throw new Error('Shared replay API configuration is missing');
   const url = new URL(base);
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
    throw new Error('Replay API must use HTTPS');
   }
   const response = await fetch(base.replace(/\/+$/, '') + '/replay/scenarios/' + encodeURIComponent(id), {
-   method: entry ? 'PUT' : 'GET',
+   method,
    headers: {Authorization: `Bearer ${token}`, ...(entry ? {'Content-Type': 'application/json'} : {})},
    body: entry ? JSON.stringify(entry) : undefined,
    redirect: 'error',
    signal: AbortSignal.timeout(15000)
   });
   if (!response.ok) throw new Error(`Replay API returned HTTP ${response.status}`);
-  return response.json();
+  return response.status === 204 ? undefined : response.json();
  }
  return {
-  async read(id) { return (await request(id)).scenario; },
-  async save(entry) { await request(entry.id, entry); }
+  async read(id) { return (await request(id, 'GET')).scenario; },
+  async save(entry) { await request(entry.id, 'PUT', entry); },
+  async remove(id) { await request(id, 'DELETE'); }
  };
 }

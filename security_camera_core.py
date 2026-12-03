@@ -1074,6 +1074,7 @@ def run_detection(
     motion_record_interval_provider=None,
     capture_factory=None,
     instant_human_areas_provider=None,
+    object_main_stream=None,
     motion_recording_started=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
@@ -1393,6 +1394,12 @@ def run_detection(
                     if not upload_on_motion:
                         results = run_yolo_detection(model, frame)
 
+                        if exclusions and not replay and results[0].boxes is not None:
+                            from object_detection import detection_center_excluded
+                            result = results[0]
+                            retained = [index for index, box in enumerate(result.boxes.xyxy.tolist())
+                                        if not detection_center_excluded(box, frame.shape, exclusions)]
+                            results = [result[retained]]
                         annotated_frame = results[0].plot()
                         draw_motion_boxes(annotated_frame, motion_boxes)
                         detected_object_names = detected_object_names_from_result(model, results[0])
@@ -1559,7 +1566,22 @@ def run_detection(
                 try:
                     instant_options = (dict(instant_areas=instant_human_areas_provider())
                                        if instant_human_areas_provider else {})
-                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected else None, captured_at=replay_capture_at, **instant_options)
+                    if exclusions and not replay:
+                        instant_options["excluded_areas"] = exclusions
+                    if object_main_stream is not None:
+                        if motion_detected:
+                            sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
+                            if sample is not None:
+                                sampled_at, captured_at, main_frame = sample
+                                object_recorder.detector.submit(
+                                    object_recorder.camera, main_frame, sampled_at, motion_boxes,
+                                    captured_at=captured_at, **instant_options)
+                            elif not main_available:
+                                # Preserve live detection while the main stream starts or reconnects.
+                                object_recorder.detector.submit(
+                                    object_recorder.camera, frame, loop_now, motion_boxes, **instant_options)
+                        instant_options["submit_instant"] = False
+                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at, **instant_options)
                     if replay and checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_result_callback:

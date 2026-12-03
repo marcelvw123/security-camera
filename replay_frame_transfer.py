@@ -26,7 +26,7 @@ def transfer_frame(path: Path, recorded_at: str):
     try:
         with path.open('rb') as frame:
             return upload_fixture(fields, frame, os.fstat(frame.fileno()).st_size,
-                                  device=config)['status']
+                                  device=config, timeout=20)['status']
     except HTTPError as error:
         if error.code == 409:
             return 'already_saved'

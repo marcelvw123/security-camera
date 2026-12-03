@@ -134,6 +134,32 @@ app.put('/replay/media/:id/labels', express.json({limit:'64kb'}), async (req, re
   res.json({status:'saved'});
  } catch (error) { next(error); }
 });
+app.delete('/replay/media/:id/labels/:offset', async (req, res, next) => {
+ try {
+  if (req.get('X-Replay-Action') !== 'delete-frame') return res.sendStatus(403);
+  const {id, offset} = req.params;
+  const timestamp = Number(offset);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id) ||
+      !/^\d+$/.test(offset) || !replayOffset(timestamp)) return res.sendStatus(400);
+  const scenario = await replayManifest.read(id);
+  if (!scenario?.clip) return res.sendStatus(404);
+  const frames = scenario.training_frames || [];
+  const remaining = frames.filter(frame => frame.offset_ms !== timestamp);
+  if (remaining.length !== frames.length) {
+   scenario.training_frames = remaining;
+   await replayManifest.save(scenario);
+  }
+  return res.sendStatus(204);
+ } catch (error) { next(error); }
+});
+app.delete('/replay/media/:id', async (req, res, next) => {
+ try {
+  if (req.get('X-Replay-Action') !== 'delete') return res.sendStatus(403);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(req.params.id)) return res.sendStatus(400);
+  await replayManifest.remove(req.params.id);
+  return res.sendStatus(204);
+ } catch (error) { next(error); }
+});
 app.get('/replay/media/:id', async (req, res, next) => {
  try {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(req.params.id)) return res.sendStatus(400);

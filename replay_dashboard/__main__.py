@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from app_config import load_dotenv
 from scripts.replay_alerts import replay_storage
+from replay_object_checks import available_replay_models, default_replay_model
 from replay_scenarios_client import load_scenarios, upload_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,17 +38,25 @@ class Replay:
             raise ValueError('Expected a version 1 replay suite.')
         return manifest['cases']
 
-    def start(self):
+    def start(self, model=None, case_id=None):
         with self.lock:
             if self.state['phase'] == 'running':
                 return False
+            models = available_replay_models()
+            if model is None:
+                model = default_replay_model(models)
+            if model not in models:
+                raise ValueError('The selected model is not installed.')
             self.cases = self.read_cases()
-            if not self.cases:
+            selected = self.cases if case_id is None else [case for case in self.cases if case['id'] == case_id]
+            if case_id is not None and not selected:
+                raise ValueError('Replay case not found.')
+            if not selected:
                 raise ValueError('Add a fixture or import the manifest before running the suite.')
-            replay_storage(self.cases)
+            replay_storage(selected)
             self.state = {'phase': 'running', 'results': {}, 'message': '',
-                          'run_count': len(self.cases)}
-            Thread(target=self.run, daemon=True).start()
+                          'run_count': len(selected), 'run_model': model}
+            Thread(target=self.run, args=(model, case_id), daemon=True).start()
             return True
 
     def add_case(self, fields, stream, size):
@@ -73,7 +82,7 @@ class Replay:
             if self.state['phase'] != 'running':
                 self.cases = cases
 
-    def run(self):
+    def run(self, model, case_id):
         phase, message = 'error', 'The runner stopped before writing a report. Check the terminal for details.'
         try:
             with TemporaryDirectory() as folder:
@@ -83,7 +92,9 @@ class Replay:
                 if manifest is None:
                     manifest = Path(folder) / 'suite.json'
                     manifest.write_text(json.dumps({'schema_version': 1, 'cases': self.cases}))
-                command.extend(['--manifest', str(manifest)])
+                command.extend(['--manifest', str(manifest), '--model', model])
+                if case_id is not None:
+                    command.extend(['--case', case_id])
                 with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as process:
                     for line in process.stdout:
                         parts = line.strip().split(maxsplit=2)
@@ -140,10 +151,12 @@ def main():
                         replay.refresh_cases()
                     except (OSError, ValueError):
                         load_error = 'Could not load the shared replay suite. Check cloud API settings and deployment.'
+                models = available_replay_models()
                 with replay.lock:
                     payload = json.dumps({**replay.state, 'cases': replay.cases,
                                           'manifest': replay.manifest.name if replay.manifest else 'Shared cloud replay suite',
-                                          'load_error': load_error}).encode()
+                                          'load_error': load_error, 'default_model': default_replay_model(models),
+                                          'models': {key: profile[0] for key, profile in models.items()}}).encode()
                 return self.send(payload)
             self.send_error(404)
 
@@ -156,7 +169,8 @@ def main():
             if request.path == '/api/cases':
                 return self.save_case(parse_qs(request.query))
             try:
-                started = replay.start()
+                query = parse_qs(request.query)
+                started = replay.start(query.get('model', [None])[0], query.get('case', [None])[0])
             except (ValueError, OSError) as error:
                 message = str(error) if isinstance(error, ValueError) else 'Could not read the manifest.'
                 return self.send(json.dumps({'error': message}).encode(), status=400)
