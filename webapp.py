@@ -729,6 +729,28 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             return self.send_html(INDEX_HTML)
+        if parsed.path == "/assessment-view.js":
+            script = Path(__file__).with_name("assessment-view.js").read_bytes()
+            return self.send_assessment_content(script, "application/javascript; charset=utf-8")
+        if parsed.path == "/api/clip-assessments" or parsed.path.startswith("/api/clip-assessments/"):
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            if parsed.path == "/api/clip-assessments":
+                offset = parse_qs(parsed.query).get("offset", ["0"])[0]
+                if not re.fullmatch(r"[0-9]{1,9}", offset):
+                    return self.send_json({"error": "Invalid assessment page"}, HTTPStatus.BAD_REQUEST)
+                result = archive_request(f"/clip-assessments?offset={offset}")
+                return self.send_assessment_content(
+                    json.dumps(result if result is not None else {}).encode("utf-8"),
+                    "application/json", HTTPStatus.OK if result is not None else HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            frame = re.fullmatch(r"/api/clip-assessments/(clip_[0-9a-fA-F-]{36})/frames/([1-3])", parsed.path)
+            if not frame:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            image = archive_request(f"/clip-assessments/{frame[1]}/frames/{frame[2]}", jpeg=True)
+            if image is None:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            return self.send_assessment_content(image, "image/jpeg")
         if parsed.path == "/api/defaults":
             return self.send_json(
                 {
@@ -1252,6 +1274,15 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_assessment_content(self, body, content_type, status=HTTPStatus.OK):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_json(self, payload, status=HTTPStatus.OK):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1682,7 +1713,18 @@ INDEX_HTML = r"""<!doctype html>
       .stream-top { grid-template-columns: 1fr; }
       .row, .video-controls { grid-template-columns: 1fr; }
     }
+
+.assessment-panel { margin-block: 1.5rem; }
+.assessment-panel summary { cursor: pointer; overflow-wrap: anywhere; }
+.assessment-panel > summary { font-size: 1.25rem; font-weight: 700; margin-bottom: .75rem; }
+.assessment-entry { padding: .75rem 0; border-bottom: 1px solid currentColor; overflow-wrap: anywhere; }
+.assessment-entry p { white-space: pre-wrap; }
+.assessment-frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; margin-block: .75rem; }
+.assessment-frames figure { margin: 0; }
+.assessment-frames img { display: block; max-width: 100%; height: auto; border-radius: .375rem; }
+.assessment-frames figcaption { margin-top: .35rem; }
   </style>
+<script defer src="/assessment-view.js"></script>
 </head>
 <body>
   <header>
@@ -1760,6 +1802,13 @@ INDEX_HTML = r"""<!doctype html>
         <div id="mediaMore" class="media-more" hidden><button id="loadMoreMedia" class="secondary" type="button">Show more</button></div>
       </section>
     </div>
+<details id="clip-assessments" class="assessment-panel">
+  <summary>Gemma assessments</summary>
+  <button type="button" id="assessment-refresh">Refresh assessments</button>
+  <p id="assessment-status" role="status"></p>
+  <div id="assessment-list"></div>
+  <button type="button" id="assessment-more" hidden>Show more</button>
+</details>
   </main>
   <dialog id="connectionDialog" class="connection-dialog" aria-labelledby="connectionTitle">
     <div class="section-head"><h2 id="connectionTitle">Connection settings</h2><button id="connectionClose" class="secondary" type="button">Close</button></div>

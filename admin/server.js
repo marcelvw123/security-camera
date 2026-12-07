@@ -69,7 +69,7 @@ app.use((req,res,next) => {
    return res.set('WWW-Authenticate','Basic realm="Camera Archive", charset="UTF-8"').sendStatus(401);
   }
  }
- const publicAsset = req.method === 'GET' && ['/style.css', '/app.js'].includes(req.path);
+ const publicAsset = req.method === 'GET' && ['/style.css', '/app.js', '/assessment-view.js'].includes(req.path);
  const navigation = req.method === 'GET' && req.path === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
  if (req.headers['sec-fetch-site'] === 'cross-site' && !publicAsset && !navigation) return res.sendStatus(403);
  next();
@@ -200,6 +200,35 @@ app.use('/replay', replayRunner({
  root: process.env.ADMIN_REPLAY_ROOT || fileURLToPath(new URL('../', import.meta.url)),
  python: process.env.ADMIN_REPLAY_PYTHON || fileURLToPath(new URL('../.venv/bin/python', import.meta.url)),
 }));
+app.get('/api/clip-assessments', async (req, res, next) => {
+ try {
+  const offset = req.query.offset ?? '0';
+  if (typeof offset !== 'string' || !/^\d{1,9}$/.test(offset)) return res.sendStatus(400);
+  const result = await (await pool()).request().input('offset', sql.Int, Number(offset)).query(`
+    SELECT a.ClipId,a.Model,a.Prompt,a.Scenario,a.IsSuspicious,a.Reasoning,a.CreatedAt,
+           v.DeviceId,v.Camera,v.Filename,d.Name AS DeviceName,
+           (SELECT count(*) FROM dbo.ClipAssessmentFrames f WHERE f.ClipId=a.ClipId) AS FrameCount,
+           coalesce((SELECT f.IsDetectionFrame FROM dbo.ClipAssessmentFrames f
+                     WHERE f.ClipId=a.ClipId AND f.FrameOrder=1),cast(0 AS bit)) AS HasDetectionFrame
+    FROM dbo.ClipAssessments a
+    JOIN dbo.VideoClips v ON v.ClipId=a.ClipId
+    JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
+    ORDER BY a.CreatedAt DESC,a.ClipId DESC OFFSET @offset ROWS FETCH NEXT 21 ROWS ONLY`);
+  const rows = result.recordset;
+  res.json({items:rows.slice(0,20),has_more:rows.length>20});
+ } catch (error) { next(error); }
+});
+app.get('/api/clip-assessments/:clipId/frames/:frameOrder', async (req, res, next) => {
+ try {
+  const {clipId,frameOrder}=req.params;
+  if (!/^clip_[0-9a-f-]{36}$/i.test(clipId) || !/^[1-3]$/.test(frameOrder)) return res.sendStatus(404);
+  const result = await (await pool()).request()
+    .input('clipId',sql.NVarChar(100),clipId).input('frameOrder',sql.TinyInt,Number(frameOrder))
+    .query('SELECT Jpeg FROM dbo.ClipAssessmentFrames WHERE ClipId=@clipId AND FrameOrder=@frameOrder');
+  const jpeg = result.recordset[0]?.Jpeg;
+  return jpeg ? res.type('jpeg').send(jpeg) : res.sendStatus(404);
+ } catch (error) { next(error); }
+});
 app.get('/api/homes',async(req,res,next)=>{try {
  const result=await (await pool()).request().query(`SELECT DeviceId, Name, IsActive, LastSeenAt FROM dbo.Devices ORDER BY COALESCE(Name,DeviceId),DeviceId`);
  res.json(result.recordset);

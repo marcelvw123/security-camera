@@ -13,3 +13,13 @@
 .badges{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}.badge-alert{background:#fff0d8;color:#844407}
 
 .controls input[type=search]{width:100%;min-width:0;border:1px solid #d8e2e7;border-radius:8px;padding:10px 12px;background:#fff;color:inherit;font:inherit}
+
+.assessment-panel { margin-block: 1.5rem; }
+.assessment-panel summary { cursor: pointer; overflow-wrap: anywhere; }
+.assessment-panel > summary { font-size: 1.25rem; font-weight: 700; margin-bottom: .75rem; }
+.assessment-entry { padding: .75rem 0; border-bottom: 1px solid currentColor; overflow-wrap: anywhere; }
+.assessment-entry p { white-space: pre-wrap; }
+.assessment-frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; margin-block: .75rem; }
+.assessment-frames figure { margin: 0; }
+.assessment-frames img { display: block; max-width: 100%; height: auto; border-radius: .375rem; }
+.assessment-frames figcaption { margin-top: .35rem; }
