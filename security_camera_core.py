@@ -154,6 +154,7 @@ class ClipYoloAnalysis:
     scenario_match: Optional[ScenarioMatch]
     detected_objects: Set[str]
     annotated_clip_path: Optional[Path] = None
+    detection_frame_path: Optional[Path] = None
 
 
 class ManagedVideoWriter:
@@ -460,6 +461,7 @@ def upload_saved_clip(
     trigger_id=None,
     analysis_callback=noop_analysis_callback,
     upload_on_motion=False,
+    detection_frame_path=None,
 ):
     clip_path = Path(clip_path)
     log_trigger_step(trigger_id, "STEP_7_GEMMA_ANALYSIS_STARTED", "clip=%s", clip_path)
@@ -491,6 +493,8 @@ def upload_saved_clip(
         "scenario": scenario_name,
         "trigger_id": trigger_id,
     }
+    if detection_frame_path is not None:
+        metadata["detection_frame_path"] = detection_frame_path
     if gemma_analysis:
         metadata.update(
             {
@@ -591,6 +595,7 @@ def analyze_saved_clip_with_yolo(
     class_ids = target_class_ids(model, SCENARIO_OBJECTS)
     detected_objects = set()
     scenario_match = None
+    detection_frame_path = None
     frame_index = 0
     processed_frames = 0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -633,7 +638,7 @@ def analyze_saved_clip_with_yolo(
                 current_match = detector.record_detection(source_name, frame_objects, detected_at=detected_at)
                 if scenario_match is None and current_match is not None:
                     scenario_match = current_match
-                    save_scenario_frame(
+                    detection_frame_path = save_scenario_frame(
                         results[0].plot(),
                         trigger_id,
                         source_name,
@@ -671,7 +676,7 @@ def analyze_saved_clip_with_yolo(
         )
         status_callback(f"Scenario found in saved clip: {clip_path.name} ({scenario_match.name})")
         analysis_callback(clip_path.name, f"Scenario found: {scenario_match.name}", 100)
-        return ClipYoloAnalysis(scenario_match, set(scenario_match.objects), annotated_output_path)
+        return ClipYoloAnalysis(scenario_match, set(scenario_match.objects), annotated_output_path, detection_frame_path)
 
     log_trigger_step(
         trigger_id,
@@ -694,6 +699,7 @@ def finalize_recorded_clip(
     reason=None,
     live_scenario_match=None,
     live_detected_objects=None,
+    live_detection_frame_path=None,
     status_callback=noop_status_callback,
     analysis_callback=noop_analysis_callback,
     upload_on_motion=False,
@@ -733,6 +739,7 @@ def finalize_recorded_clip(
                 detected_objects or live_scenario_match.objects,
                 "scenario_camera_detection",
                 live_scenario_match.name,
+                detection_frame_path=live_detection_frame_path,
                 trigger_id=trigger_id,
                 analysis_callback=analysis_callback,
                 upload_on_motion=upload_on_motion,
@@ -806,6 +813,7 @@ def finalize_recorded_clip(
             yolo_analysis.detected_objects,
             "scenario_camera_detection",
             yolo_analysis.scenario_match.name,
+            detection_frame_path=yolo_analysis.detection_frame_path,
             trigger_id=trigger_id,
             analysis_callback=analysis_callback,
             upload_on_motion=upload_on_motion,
@@ -975,6 +983,7 @@ def save_trigger_debug_frame(annotated_frame, raw_frame, trigger_id, source_name
             objects=objects,
             frame_variant="raw",
         )
+        return raw_scenario_frame_path
     else:
         log_trigger_step(trigger_id, "STEP_3_RAW_DEBUG_FRAME_SAVE_FAILED", "image=%s", raw_frame_path)
 
@@ -1110,6 +1119,7 @@ def run_detection(
     active_clip_objects = set()
     active_clip_scenario_detector = None
     active_clip_scenario_match = None
+    active_detection_frame_path = None
     active_trigger_id = None
     pending_trigger_id = None
     clip_start_time = 0.0
@@ -1260,6 +1270,7 @@ def run_detection(
                             reason="read_failures_after_recording_window",
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
                             analysis_callback=analysis_callback,
@@ -1269,6 +1280,7 @@ def run_detection(
                     active_clip_objects = set()
                     active_clip_scenario_detector = None
                     active_clip_scenario_match = None
+                    active_detection_frame_path = None
                     active_trigger_id = None
                     pending_trigger_id = None
                     clip_start_time = 0.0
@@ -1301,6 +1313,7 @@ def run_detection(
                             reason="stream_lost",
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
                             analysis_callback=analysis_callback,
@@ -1310,6 +1323,7 @@ def run_detection(
                     active_clip_objects = set()
                     active_clip_scenario_detector = None
                     active_clip_scenario_match = None
+                    active_detection_frame_path = None
                     active_trigger_id = None
                     pending_trigger_id = None
                     clip_start_time = 0.0
@@ -1421,7 +1435,7 @@ def run_detection(
                                     active_clip_scenario_match.name,
                                     active_clip_path,
                                 )
-                                save_scenario_frame(
+                                active_detection_frame_path = save_scenario_frame(
                                     annotated_frame,
                                     active_trigger_id,
                                     window_title,
@@ -1501,6 +1515,7 @@ def run_detection(
                 active_clip_objects = set(relevant_objects)
                 active_clip_scenario_detector = None if upload_on_motion else ScenarioDetector(window_seconds=CLIP_SECONDS, cooldown_seconds=0)
                 active_clip_scenario_match = None
+                active_detection_frame_path = None
                 if DETECT_DURING_RECORDING and not upload_on_motion:
                     active_clip_scenario_match = active_clip_scenario_detector.record_detection(
                         window_title,
@@ -1537,7 +1552,7 @@ def run_detection(
                         active_clip_scenario_match.name,
                         active_clip_path,
                     )
-                    save_scenario_frame(
+                    active_detection_frame_path = save_scenario_frame(
                         annotated_frame,
                         active_trigger_id,
                         window_title,
@@ -1654,6 +1669,7 @@ def run_detection(
                             trigger_id=active_trigger_id,
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
                             analysis_callback=analysis_callback,
@@ -1663,6 +1679,7 @@ def run_detection(
                     active_clip_objects = set()
                     active_clip_scenario_detector = None
                     active_clip_scenario_match = None
+                    active_detection_frame_path = None
                     active_trigger_id = None
                     pending_trigger_id = None
                     clip_start_time = 0.0
@@ -1692,6 +1709,7 @@ def run_detection(
                     reason="stream_stopped",
                     live_scenario_match=active_clip_scenario_match,
                     live_detected_objects=active_clip_objects,
+                    live_detection_frame_path=active_detection_frame_path,
                     upload_on_motion=upload_on_motion,
                     status_callback=status_callback,
                     analysis_callback=analysis_callback,

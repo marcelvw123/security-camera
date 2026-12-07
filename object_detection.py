@@ -680,7 +680,9 @@ class ObjectClipRecorder:
                 logging.info('Object clip saved: %s', writer.path)
             finally:
                 from motion_clip_metadata import finish_metadata, load_metadata
-                finish_metadata(writer.path, trigger_offset_seconds=getattr(writer, 'trigger_offset_seconds', None))
+                offset = getattr(writer, 'trigger_offset_seconds', None)
+                finish_metadata(writer.path, trigger_offset_seconds=offset,
+                                trigger_frame_index=round(offset * self.fps) if isinstance(offset, (float, int)) else None)
                 self.status_callback(False)
             if saved and self.send_alerts and os.getenv('WHATSAPP_OBJECT_ALERTS_ENABLED', '').lower() in ('1', 'true', 'yes', 'on'):
                 metadata = load_metadata(writer.path)

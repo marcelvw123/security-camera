@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloud_upload import CloudUploadConfig
+from cloud_upload import CloudUploadConfig, build_upload_url_request, complete_clip_upload
 
 
 class CloudUploadConfigTests(unittest.TestCase):
@@ -28,3 +28,21 @@ class CloudUploadConfigTests(unittest.TestCase):
                 self.assertEqual(config.api_base_url, 'https://env.test')
                 self.assertEqual(config.device_id, 'env')
                 self.assertEqual(config.device_token, 'env')
+
+
+    def test_detection_evidence_is_sent_only_at_completion(self):
+        config = CloudUploadConfig('https://example.test', 'device', 'token')
+        details = {'blob_url': 'https://example.test/clip.mp4'}
+        with tempfile.TemporaryDirectory() as directory, patch('cloud_upload.post_json') as post:
+            clip = Path(directory) / 'clip.mp4'
+            clip.touch()
+            for metadata, field, expected in [
+                ({'detection_frame_index': 0}, 'detection_frame_index', 0),
+                ({'detection_frame_path': Path(directory) / 'trigger.jpg'}, 'detection_frame_jpeg', 'encoded'),
+            ]:
+                with self.subTest(field=field), patch('cloud_upload.encode_detection_frame', return_value='encoded'):
+                    upload = build_upload_url_request(config, clip, 'video/mp4', metadata)
+                    self.assertTrue(upload.keys().isdisjoint(metadata))
+                    complete_clip_upload(config, 'clip_123', clip, details, metadata)
+                    self.assertEqual(post.call_args.args[1], '/clips/clip_123/complete')
+                    self.assertEqual(post.call_args.args[2][field], expected)

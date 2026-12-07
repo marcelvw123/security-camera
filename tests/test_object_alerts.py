@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import object_alerts
 import security_camera_core as core
-from motion_clip_metadata import start_metadata, update_metadata
+from motion_clip_metadata import finish_metadata, start_metadata, update_metadata
 
 
 class ObjectAlertTests(unittest.TestCase):
@@ -45,8 +45,13 @@ class ObjectAlertTests(unittest.TestCase):
              patch.object(object_alerts, 'ffmpeg_executable', return_value='ffmpeg'), \
              patch.object(object_alerts.subprocess, 'run'), \
              patch.object(object_alerts, 'upload_clip', return_value=True) as upload:
-            self.assertTrue(object_alerts._send(Path(directory)/'clip.mp4', 'Camera 801', ['car']))
+            clip = Path(directory) / 'clip.mp4'
+            start_metadata(clip)
+            update_metadata(clip, ['car'], alerts=[{'label': 'car'}])
+            finish_metadata(clip, trigger_offset_seconds=3.7, trigger_frame_index=37)
+            self.assertTrue(object_alerts._send(clip, 'Camera 801', ['car']))
             metadata = upload.call_args.args[1]
             self.assertEqual(metadata['scenario'], 'object_detected')
             self.assertEqual(metadata['detected_objects'], ['car'])
+            self.assertEqual(metadata['detection_frame_index'], 37)
             self.assertFalse(metadata['upload_on_motion'])

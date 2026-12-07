@@ -67,12 +67,14 @@ def update_metadata(clip_path, labels, evidence=None, alerts=None, decisions=Non
     write_metadata(clip_path, data)
 
 
-def finish_metadata(clip_path, *, trigger_offset_seconds=None):
+def finish_metadata(clip_path, *, trigger_offset_seconds=None, trigger_frame_index=None):
     data = load_metadata(clip_path)
     if data is not None:
         data['recording'] = False
         if isinstance(trigger_offset_seconds, (float, int)) and data.get('alert_events'):
             data['alert_events'][0]['live_trigger_offset_seconds'] = trigger_offset_seconds
+            if trigger_frame_index is not None:
+                data['alert_events'][0]['detection_frame_index'] = trigger_frame_index
         write_metadata(clip_path, data)
 
 

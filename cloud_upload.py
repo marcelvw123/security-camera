@@ -1,3 +1,4 @@
+import base64
 import json
 import http.client
 import logging
@@ -98,7 +99,7 @@ def upload_file(
     clip_id = upload_details.get("clip_id") or upload_details.get("clipId")
     if clip_id:
         logging.info("Reporting cloud upload completion for clip_id=%s", clip_id)
-        result = complete_clip_upload(config, str(clip_id), upload_file_path, upload_details)
+        result = complete_clip_upload(config, str(clip_id), upload_file_path, upload_details, metadata)
         if result is None:
             logging.warning('Cloud upload completion failed for clip_id=%s', clip_id)
             return False
@@ -129,7 +130,8 @@ def build_upload_url_request(
         "content_type": content_type,
         "size_bytes": upload_file_path.stat().st_size,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        **metadata,
+        **{key: value for key, value in metadata.items()
+           if key not in ("detection_frame_index", "detection_frame_path")},
     }
     if container:
         payload["container"] = container
@@ -210,6 +212,7 @@ def complete_clip_upload(
     clip_id: str,
     clip_file: Path,
     upload_details: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     payload = {
         "device_id": config.device_id,
@@ -218,4 +221,31 @@ def complete_clip_upload(
         "blob_url": upload_details.get("blob_url") or upload_details.get("blobUrl"),
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
+    metadata = metadata or {}
+    if metadata.get("detection_frame_index") is not None:
+        payload["detection_frame_index"] = metadata["detection_frame_index"]
+    elif metadata.get("detection_frame_path") is not None:
+        image = encode_detection_frame(metadata["detection_frame_path"])
+        if image:
+            payload["detection_frame_jpeg"] = image
     return post_json(config, f"/clips/{clip_id}/complete", payload)
+
+
+def encode_detection_frame(path):
+    import cv2
+
+    try:
+        frame = cv2.imread(str(path))
+        if frame is not None:
+            height, width = frame.shape[:2]
+            scale = 768 / max(height, width)
+            if scale < 1:
+                frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
+                                   interpolation=cv2.INTER_AREA)
+            ok, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if ok and jpeg.nbytes <= 512 * 1024:
+                return base64.b64encode(jpeg.tobytes()).decode("ascii")
+    except cv2.error:
+        pass
+    logging.warning("Unable to encode the alert detection frame")
+    return None

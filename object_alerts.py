@@ -8,6 +8,7 @@ from pathlib import Path
 
 from alert_outbox import AlertOutbox
 from cloud_upload import upload_clip
+from motion_clip_metadata import load_metadata
 from video_compat import ffmpeg_executable
 
 _lock = threading.Lock()
@@ -83,11 +84,14 @@ def _send(clip_path, camera, labels):
     metadata = {'camera': camera, 'source_name': camera, 'detected': labels,
                 'detected_objects': labels, 'clip_type': 'object_detection',
                 'scenario': 'object_detected', 'upload_on_motion': False}
+    events = (load_metadata(clip_path) or {}).get('alert_events', [])
+    if events and 'detection_frame_index' in events[0]:
+        metadata['detection_frame_index'] = events[0]['detection_frame_index']
     with tempfile.TemporaryDirectory(prefix='securitycamera-alert-') as folder:
         video = Path(folder) / clip_path.name
         command = [ffmpeg, '-y', '-loglevel', 'error', '-i', str(clip_path), '-an',
                    '-c:v', 'libx264', '-threads', '1', '-profile:v', 'baseline',
-                   '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                   '-pix_fmt', 'yuv420p', '-vsync', '0', '-movflags', '+faststart',
                    '-preset', 'ultrafast', '-crf', '27', str(video)]
         try:
             subprocess.run(command, check=True, capture_output=True, timeout=300)
