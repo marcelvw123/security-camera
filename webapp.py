@@ -988,7 +988,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_TEST_BYTES:
             return self.send_json({"error": "Choose a video no larger than 25 MiB."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         if not GEMMA_TEST_SLOT.acquire(blocking=False):
-            return self.send_json({"error": "A Gemma clip test is already running."}, HTTPStatus.TOO_MANY_REQUESTS)
+            return self.send_json({"error": "A VLM clip test is already running."}, HTTPStatus.TOO_MANY_REQUESTS)
         try:
             self.connection.settimeout(30)
             status, result = assess_test_clip(self.rfile, length, captured_at)
@@ -1796,7 +1796,7 @@ INDEX_HTML = r"""<!doctype html>
 
       <section>
         <h2>Test an image or clip</h2>
-        <p class="status">Tests use default motion settings (sensitivity 5, no excluded areas). Choose where to start. Motion needs video; object and scenario tests skip motion. Scenario testing first identifies objects in the image. No WhatsApp is sent. Videos run at recording speed and may slow live detection. Test files stay on this Pi, separate from the live archive.</p>
+        <p class="status">Tests use default motion settings (sensitivity 5, no excluded areas). Choose where to start. Motion needs video; object and scenario tests skip motion. Scenario testing first identifies objects in the image. No WhatsApp is sent. Videos run at recording speed and may slow live detection. Local tests stay on this Pi, separate from the live archive. The optional VLM test sends the selected video to the cloud API.</p>
         <label for="clipTestCamera">Camera settings</label>
         <select id="clipTestCamera"><option value="">None (default settings)</option></select>
         <label for="clipTestStage">Start at</label>
@@ -1807,23 +1807,16 @@ INDEX_HTML = r"""<!doctype html>
         <input id="clipTestFile" type="file" accept=".mp4,.mov,.avi,.mkv,.m4v,.jpg,.jpeg,.png,video/*,image/jpeg,image/png">
         <label for="clipTestUrl">Or paste a direct HTTPS media URL</label>
         <input id="clipTestUrl" type="url" placeholder="https://…" maxlength="8192" autocomplete="off" spellcheck="false">
-        <div class="actions"><button id="clipTestStart" type="button">Run test</button></div>
+        <label><input id="clipTestWithVlm" type="checkbox" aria-describedby="clipTestVlmHelp" disabled> Also analyze with the VLM</label>
+        <p id="clipTestVlmHelp" class="status">VLM analysis samples frames from an uploaded video up to 25 MiB.</p>
+        <div class="actions">
+          <button id="clipTestStart" type="button">Run test</button>
+          <button id="vlmTestSubmit" class="secondary" type="button" disabled>Run VLM only</button>
+        </div>
         <div id="clipTestStatus" class="status" role="status">No test running.</div>
         <div id="clipTestResults"></div>
-      </section>
-
-      <section>
-        <h2>Test a clip with Gemma</h2>
-        <p class="status">Gemma samples frames across the clip. This test is temporary and sends no WhatsApp notification.</p>
-        <form id="gemmaTestForm">
-          <label for="gemmaTestFile">Video (up to 25 MiB)</label>
-          <input id="gemmaTestFile" type="file" accept=".mp4,.mov,.avi,.mkv,.m4v,.webm,video/*" required>
-          <label for="gemmaTestTime">Recording time in South Africa (optional)</label>
-          <input id="gemmaTestTime" type="datetime-local" step="1">
-          <div class="actions"><button id="gemmaTestSubmit" type="submit">Analyze with Gemma</button></div>
-        </form>
-        <div id="gemmaTestStatus" class="status" role="status"></div>
-        <div id="gemmaTestResult"></div>
+        <div id="vlmTestStatus" class="status" role="status"></div>
+        <div id="vlmTestResult"></div>
       </section>
 
       <section>
@@ -1850,7 +1843,7 @@ INDEX_HTML = r"""<!doctype html>
       </section>
     </div>
 <details id="clip-assessments" class="assessment-panel">
-  <summary>Gemma assessments</summary>
+  <summary>VLM assessments</summary>
   <button type="button" id="assessment-refresh">Refresh assessments</button>
   <p id="assessment-status" role="status"></p>
   <div id="assessment-list"></div>
@@ -2632,6 +2625,10 @@ INDEX_HTML = r"""<!doctype html>
         if (response.ok) renderClipTest((await response.json()).job);
       } catch (_error) { /* Keep the last status visible. */ }
     }
+    let vlmTestRunning = false;
+    function canRunVlmTest(file) {
+      return Boolean(file && file.size > 0 && file.size <= 25 * 1024 * 1024 && !/\.(jpe?g|png)$/i.test(file.name));
+    }
     function updateClipTestStage() {
       const url = $('clipTestUrl').value.trim();
       const filename = url ? url.split(/[?#]/, 1)[0] : $('clipTestFile').files[0]?.name || '';
@@ -2639,6 +2636,10 @@ INDEX_HTML = r"""<!doctype html>
       const motion = $('clipTestStage').querySelector('option[value="motion"]');
       motion.disabled = isImage;
       if (isImage && $('clipTestStage').value === 'motion') $('clipTestStage').value = 'object';
+      const canRunVlm = canRunVlmTest($('clipTestFile').files[0]);
+      $('clipTestWithVlm').disabled = !canRunVlm;
+      if (!canRunVlm) $('clipTestWithVlm').checked = false;
+      $('vlmTestSubmit').disabled = !canRunVlm || vlmTestRunning;
     }
     $('clipTestFile').addEventListener('change', () => {
       if ($('clipTestFile').files.length) $('clipTestUrl').value = '';
@@ -2654,6 +2655,16 @@ INDEX_HTML = r"""<!doctype html>
       if ((!file && !url) || !recorded) { $('clipTestStatus').textContent = 'Enter a recording time and choose a file or URL.'; return; }
       const isImage = Boolean(file && /\.(jpe?g|png)$/i.test(file.name));
       if (file && file.size > (isImage ? 25 : 250) * 1024 * 1024) { $('clipTestStatus').textContent = isImage ? 'The image must be 25 MB or smaller.' : 'The video must be 250 MB or smaller.'; return; }
+      if ($('clipTestWithVlm').checked) {
+        if (vlmTestRunning) {
+          $('vlmTestStatus').textContent = 'A VLM analysis is already running.';
+          return;
+        }
+        runVlmClipTest(file, recorded);
+      } else if (!vlmTestRunning) {
+        $('vlmTestResult').replaceChildren();
+        $('vlmTestStatus').textContent = '';
+      }
       $('clipTestStart').disabled = true;
       $('clipTestStatus').textContent = url ? 'Downloading linked media…' : 'Uploading clip…';
       try {
@@ -2668,36 +2679,36 @@ INDEX_HTML = r"""<!doctype html>
       } catch (error) { $('clipTestStatus').textContent = error.message; $('clipTestStart').disabled = false; }
     });
 
-    $('gemmaTestForm').addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const file = $('gemmaTestFile').files[0];
-      const status = $('gemmaTestStatus'), result = $('gemmaTestResult'), button = $('gemmaTestSubmit');
+    $('vlmTestSubmit').addEventListener('click', () => {
+      runVlmClipTest($('clipTestFile').files[0], $('clipTestTime').value);
+    });
+
+    async function runVlmClipTest(file, recorded) {
+      if (vlmTestRunning || !canRunVlmTest(file)) return;
+      const status = $('vlmTestStatus'), result = $('vlmTestResult');
       result.replaceChildren();
-      if (!file || !file.size || file.size > 25 * 1024 * 1024) {
-        status.textContent = 'Choose a video no larger than 25 MiB.';
-        return;
-      }
       const query = new URLSearchParams();
-      if ($('gemmaTestTime').value) query.set('recorded_at', $('gemmaTestTime').value);
-      button.disabled = true;
-      status.textContent = 'Uploading the clip and waiting for Gemma…';
+      if (recorded) query.set('recorded_at', recorded);
+      vlmTestRunning = true;
+      updateClipTestStage();
+      status.textContent = 'Uploading the clip and waiting for the VLM…';
       try {
         const response = await fetch(`/api/gemma-clip-test?${query}`, {
           method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: file,
         });
         const verdict = await response.json();
-        if (!response.ok) throw new Error(verdict.error || 'Gemma could not analyze this clip.');
+        if (!response.ok) throw new Error(verdict.error || 'The VLM could not analyze this clip.');
         const text = (tag, value) => {
           const node = document.createElement(tag);
           node.textContent = value;
           return node;
         };
         result.append(
-          text('h3', verdict.suspicious ? 'Suspicious' : 'Not suspicious'),
+          text('h3', verdict.suspicious ? 'VLM verdict: Suspicious' : 'VLM verdict: Not suspicious'),
           text('p', verdict.scenario), text('p', verdict.reasoning), text('p', `Model: ${verdict.model}`),
         );
         const prompt = document.createElement('details');
-        prompt.append(text('summary', 'Prompt sent to Gemma'), text('p', verdict.prompt));
+        prompt.append(text('summary', 'Prompt sent to the VLM'), text('p', verdict.prompt));
         result.append(prompt);
         const gallery = document.createElement('div');
         gallery.className = 'assessment-frames';
@@ -2711,13 +2722,14 @@ INDEX_HTML = r"""<!doctype html>
           gallery.append(figure);
         }
         result.append(gallery);
-        status.textContent = 'Assessment complete.';
+        status.textContent = 'VLM assessment complete.';
       } catch (error) {
         status.textContent = error.message;
       } finally {
-        button.disabled = false;
+        vlmTestRunning = false;
+        updateClipTestStage();
       }
-    });
+    }
 
     async function pollHealth() {
       try {
@@ -2879,6 +2891,7 @@ INDEX_HTML = r"""<!doctype html>
     loadLogs();
     loadMedia();
     pollHealth();
+    updateClipTestStage();
     pollClipTest();
     setInterval(pollClipTest, 3000);
     setInterval(pollHealth, 10000);

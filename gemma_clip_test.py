@@ -1,4 +1,4 @@
-"""Forward a manual Gemma test to the authenticated camera API."""
+"""Forward a manual VLM test to the authenticated camera API."""
 import http.client
 import json
 from urllib.parse import urlsplit
@@ -12,7 +12,7 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 def assess_test_clip(source, length, captured_at, config=None):
     config = config or CloudUploadConfig.from_environment()
     if config is None:
-        return 503, {"error": "Configure this device's cloud API to use Gemma clip testing."}
+        return 503, {"error": "Configure this device's cloud API to use VLM clip testing."}
 
     url = urlsplit(config.api_base_url)
     if url.scheme == "https" and url.hostname and not url.username and not url.password:
@@ -20,7 +20,7 @@ def assess_test_clip(source, length, captured_at, config=None):
     elif url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1") and not url.username and not url.password:
         connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=110)
     else:
-        return 503, {"error": "Configure an HTTPS cloud API URL for Gemma clip testing."}
+        return 503, {"error": "Configure an HTTPS cloud API URL for VLM clip testing."}
 
     def chunks():
         remaining = length
@@ -48,10 +48,13 @@ def assess_test_clip(source, length, captured_at, config=None):
             result = json.loads(body)
             if not isinstance(result, dict):
                 return 502, {"error": "The cloud API returned an unexpected response."}
+            if isinstance(result.get("error"), str):
+                # Older API deployments use the previous model name in errors.
+                result["error"] = result["error"].replace("Gemma", "VLM")
             return response.status, result
     except TimeoutError:
         return 504, {"error": "The clip test timed out. Try again shortly."}
     except (OSError, ValueError, http.client.HTTPException):
-        return 502, {"error": "Could not complete the Gemma clip test through the cloud API."}
+        return 502, {"error": "Could not complete the VLM clip test through the cloud API."}
     finally:
         connection.close()

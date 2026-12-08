@@ -28,7 +28,7 @@
     }
     entry.append(element('p', item.Reasoning), element('p', `Model: ${item.Model}`));
     const prompt = element('details');
-    prompt.append(element('summary', 'Prompt sent to Gemma'), element('p', item.Prompt));
+    prompt.append(element('summary', 'Prompt sent to the VLM'), element('p', item.Prompt));
     entry.append(prompt);
     if (item.FrameCount === 0) {
       entry.append(element('p', 'Frames were not retained for this assessment.'));
@@ -74,7 +74,7 @@
       more.hidden = !data.has_more;
       status.textContent = offset === 0 ? 'No assessments yet.' : '';
     } catch {
-      status.textContent = 'Could not load Gemma assessments.';
+      status.textContent = 'Could not load VLM assessments.';
     } finally {
       busy = false;
       refresh.disabled = false;
