@@ -47,11 +47,12 @@ class ObjectAlertTests(unittest.TestCase):
              patch.object(object_alerts, 'upload_clip', return_value=True) as upload:
             clip = Path(directory) / 'clip.mp4'
             start_metadata(clip)
-            update_metadata(clip, ['car'], alerts=[{'label': 'car'}])
+            update_metadata(clip, ['car'], alerts=[{'label': 'car', 'captured_at': '2026-12-08T22:15:00+02:00'}])
             finish_metadata(clip, trigger_offset_seconds=3.7, trigger_frame_index=37)
             self.assertTrue(object_alerts._send(clip, 'Camera 801', ['car']))
             metadata = upload.call_args.args[1]
             self.assertEqual(metadata['scenario'], 'object_detected')
             self.assertEqual(metadata['detected_objects'], ['car'])
             self.assertEqual(metadata['detection_frame_index'], 37)
+            self.assertEqual(metadata['created_at'], '2026-12-08T22:15:00+02:00')
             self.assertFalse(metadata['upload_on_motion'])

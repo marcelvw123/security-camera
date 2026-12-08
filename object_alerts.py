@@ -85,8 +85,12 @@ def _send(clip_path, camera, labels):
                 'detected_objects': labels, 'clip_type': 'object_detection',
                 'scenario': 'object_detected', 'upload_on_motion': False}
     events = (load_metadata(clip_path) or {}).get('alert_events', [])
-    if events and 'detection_frame_index' in events[0]:
-        metadata['detection_frame_index'] = events[0]['detection_frame_index']
+    if events:
+        event = events[0]
+        if event.get('captured_at'):
+            metadata['created_at'] = event['captured_at']
+        if 'detection_frame_index' in event:
+            metadata['detection_frame_index'] = event['detection_frame_index']
     with tempfile.TemporaryDirectory(prefix='securitycamera-alert-') as folder:
         video = Path(folder) / clip_path.name
         command = [ffmpeg, '-y', '-loglevel', 'error', '-i', str(clip_path), '-an',

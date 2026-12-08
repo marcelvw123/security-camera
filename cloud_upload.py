@@ -105,7 +105,8 @@ def upload_file(
             return False
         if 'whatsapp_alert' in result:
             logging.info('WhatsApp alert result for clip_id=%s: %s', clip_id, result['whatsapp_alert'])
-        if metadata.get('scenario') == 'object_detected' and result.get('whatsapp_alert') != 'sent':
+        if metadata.get('scenario') == 'object_detected' and result.get('whatsapp_alert') not in (
+                'sent', 'skipped_not_suspicious', 'skipped_assessment_unavailable'):
             logging.error('WhatsApp object alert not confirmed for clip_id=%s: %s', clip_id, result.get('whatsapp_alert', 'missing result'))
             return False
 
