@@ -33,6 +33,10 @@
     if (item.FrameCount === 0) {
       entry.append(element('p', 'Frames were not retained for this assessment.'));
     } else {
+      if (item.Prompt?.includes('Read the contact sheets in order')) {
+        entry.append(element('p', 'The VLM received these sampled frames grouped into contact sheets.'));
+      }
+      const detectionOrder = item.DetectionFrameOrder ?? (item.HasDetectionFrame ? 1 : 0);
       const gallery = element('div');
       gallery.className = 'assessment-frames';
       entry.append(gallery);
@@ -40,7 +44,7 @@
         if (!entry.open) return;
         entry.removeEventListener('toggle', showFrames);
         for (let frameOrder = 1; frameOrder <= item.FrameCount; frameOrder += 1) {
-          const label = frameOrder === 1 && item.HasDetectionFrame ? 'Detection frame' : `Context frame ${frameOrder - Number(item.HasDetectionFrame)}`;
+          const label = frameOrder === detectionOrder ? 'Detection frame' : `Context frame ${frameOrder - Number(detectionOrder > 0 && frameOrder > detectionOrder)}`;
           const image = element('img');
           image.src = `/api/clip-assessments/${encodeURIComponent(item.ClipId)}/frames/${frameOrder}`;
           image.alt = label;

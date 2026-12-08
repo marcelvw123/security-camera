@@ -6,7 +6,8 @@ from urllib.parse import urlsplit
 from cloud_upload import CloudUploadConfig
 
 MAX_TEST_BYTES = 25 * 1024 * 1024
-MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+TEST_RESPONSE_TIMEOUT_SECONDS = 150
 
 
 def assess_test_clip(source, length, captured_at, config=None):
@@ -16,9 +17,9 @@ def assess_test_clip(source, length, captured_at, config=None):
 
     url = urlsplit(config.api_base_url)
     if url.scheme == "https" and url.hostname and not url.username and not url.password:
-        connection = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=110)
+        connection = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=TEST_RESPONSE_TIMEOUT_SECONDS)
     elif url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1") and not url.username and not url.password:
-        connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=110)
+        connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=TEST_RESPONSE_TIMEOUT_SECONDS)
     else:
         return 503, {"error": "Configure an HTTPS cloud API URL for VLM clip testing."}
 

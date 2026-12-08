@@ -19,6 +19,7 @@ from app_config import load_dotenv
 
 
 DEFAULT_TIMEOUT_SECONDS = 120
+CLIP_COMPLETION_TIMEOUT_SECONDS = 180
 UPLOAD_URL_ENDPOINT = "/clips/upload-url"
 MAX_DETECTION_JPEG_BYTES = 512 * 1024
 
@@ -142,7 +143,7 @@ def build_upload_url_request(
     return payload
 
 
-def post_json(config: CloudUploadConfig, endpoint: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def post_json(config: CloudUploadConfig, endpoint: str, payload: Dict[str, Any], *, timeout=DEFAULT_TIMEOUT_SECONDS) -> Optional[Dict[str, Any]]:
     url = urljoin(f"{config.api_base_url}/", endpoint.lstrip("/"))
     request = Request(
         url,
@@ -156,7 +157,7 @@ def post_json(config: CloudUploadConfig, endpoint: str, payload: Dict[str, Any])
     )
 
     try:
-        with urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS) as response:
+        with urlopen(request, timeout=timeout) as response:
             response_body = response.read().decode("utf-8")
             if not response_body:
                 logging.info("Cloud API response for %s: HTTP %s with empty body", endpoint, response.status)
@@ -242,7 +243,7 @@ def complete_clip_upload(
         payload["detection_frame_jpeg"] = image
     elif metadata.get("detection_frame_index") is not None:
         payload["detection_frame_index"] = metadata["detection_frame_index"]
-    return post_json(config, f"/clips/{clip_id}/complete", payload)
+    return post_json(config, f"/clips/{clip_id}/complete", payload, timeout=CLIP_COMPLETION_TIMEOUT_SECONDS)
 
 
 def encode_detection_jpeg(frame):

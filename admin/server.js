@@ -208,8 +208,8 @@ app.get('/api/clip-assessments', async (req, res, next) => {
     SELECT a.ClipId,a.Model,a.Prompt,a.Scenario,a.IsSuspicious,a.Reasoning,a.CreatedAt,
            v.DeviceId,v.Camera,v.Filename,d.Name AS DeviceName,
            (SELECT count(*) FROM dbo.ClipAssessmentFrames f WHERE f.ClipId=a.ClipId) AS FrameCount,
-           coalesce((SELECT f.IsDetectionFrame FROM dbo.ClipAssessmentFrames f
-                     WHERE f.ClipId=a.ClipId AND f.FrameOrder=1),cast(0 AS bit)) AS HasDetectionFrame
+           (SELECT min(f.FrameOrder) FROM dbo.ClipAssessmentFrames f
+            WHERE f.ClipId=a.ClipId AND f.IsDetectionFrame=1) AS DetectionFrameOrder
     FROM dbo.ClipAssessments a
     JOIN dbo.VideoClips v ON v.ClipId=a.ClipId
     JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
@@ -221,7 +221,7 @@ app.get('/api/clip-assessments', async (req, res, next) => {
 app.get('/api/clip-assessments/:clipId/frames/:frameOrder', async (req, res, next) => {
  try {
   const {clipId,frameOrder}=req.params;
-  if (!/^clip_[0-9a-f-]{36}$/i.test(clipId) || !/^[1-3]$/.test(frameOrder)) return res.sendStatus(404);
+  if (!/^clip_[0-9a-f-]{36}$/i.test(clipId) || !/^(?:[1-9]|1[0-9]|20)$/.test(frameOrder)) return res.sendStatus(404);
   const result = await (await pool()).request()
     .input('clipId',sql.NVarChar(100),clipId).input('frameOrder',sql.TinyInt,Number(frameOrder))
     .query('SELECT Jpeg FROM dbo.ClipAssessmentFrames WHERE ClipId=@clipId AND FrameOrder=@frameOrder');

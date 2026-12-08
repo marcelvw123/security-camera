@@ -748,7 +748,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                     json.dumps(result if result is not None else {}).encode("utf-8"),
                     "application/json", HTTPStatus.OK if result is not None else HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-            frame = re.fullmatch(r"/api/clip-assessments/(clip_[0-9a-fA-F-]{36})/frames/([1-3])", parsed.path)
+            frame = re.fullmatch(r"/api/clip-assessments/(clip_[0-9a-fA-F-]{36})/frames/([1-9]|1[0-9]|20)", parsed.path)
             if not frame:
                 return self.send_error(HTTPStatus.NOT_FOUND)
             image = archive_request(f"/clip-assessments/{frame[1]}/frames/{frame[2]}", jpeg=True)
@@ -1808,7 +1808,7 @@ INDEX_HTML = r"""<!doctype html>
         <label for="clipTestUrl">Or paste a direct HTTPS media URL</label>
         <input id="clipTestUrl" type="url" placeholder="https://…" maxlength="8192" autocomplete="off" spellcheck="false">
         <label><input id="clipTestWithVlm" type="checkbox" aria-describedby="clipTestVlmHelp" disabled> Also analyze with the VLM</label>
-        <p id="clipTestVlmHelp" class="status">VLM analysis samples frames from an uploaded video up to 25 MiB.</p>
+        <p id="clipTestVlmHelp" class="status">VLM analysis samples up to 10 evenly spaced frames from an uploaded video up to 25 MiB.</p>
         <div class="actions">
           <button id="clipTestStart" type="button">Run test</button>
           <button id="vlmTestSubmit" class="secondary" type="button" disabled>Run VLM only</button>

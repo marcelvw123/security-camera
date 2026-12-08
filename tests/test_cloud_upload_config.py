@@ -63,6 +63,7 @@ class CloudUploadConfigTests(unittest.TestCase):
             sent = post.call_args.args[2]
             self.assertEqual(base64.b64decode(sent['detection_frame_jpeg']), jpeg)
             self.assertNotIn('detection_frame_index', sent)
+            self.assertEqual(post.call_args.kwargs['timeout'], 180)
 
             original.write_bytes(b'corrupt image')
             complete_clip_upload(config, 'clip_123', clip, details, metadata)
