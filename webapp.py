@@ -24,11 +24,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 from app_config import load_dotenv
 from camera_discovery import DiscoveredStream, discover_nvr_streams
 from camera_registry import CameraRegistry
 from archive_client import archive_request, list_archive
+from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
 from network_guess import likely_dvr_ip
 from motion_difference import FrameDifferenceMotion
 from object_detection import LocalVehicleVerifier
@@ -50,6 +52,8 @@ DEFAULT_MOTION_SENSITIVITY = 5
 EXCLUSIONS_FILE = Path(__file__).resolve().parent / "motion_exclusions.json"
 EXCLUSIONS_LOCK = threading.RLock()
 MAX_PRIORITY_AREAS = 4
+GEMMA_TEST_SLOT = threading.BoundedSemaphore(1)
+GEMMA_CAPTURE_ZONE = ZoneInfo("Africa/Johannesburg")
 INSTANT_HUMAN_FILE = EXCLUSIONS_FILE.with_name("instant_human_areas.json")
 VEHICLE_AREAS_FILE = Path(__file__).resolve().parent / "vehicle_detection_areas.json"
 VEHICLE_AREAS_LOCK = threading.RLock()
@@ -911,6 +915,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == '/api/gemma-clip-test':
+            return self.handle_gemma_clip_test(parsed)
         if parsed.path == '/api/clip-test':
             return self.handle_clip_test(parsed)
         if parsed.path == "/api/analyzed-frame/replay":
@@ -962,6 +968,33 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/preview/set":
             return self.handle_preview_set()
         self.send_error(HTTPStatus.NOT_FOUND)
+
+    def handle_gemma_clip_test(self, parsed):
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        if self.headers.get_content_type() != "application/octet-stream":
+            return self.send_json({"error": "Choose a video to test."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_time = parse_qs(parsed.query).get("recorded_at", [""])[0]
+            captured_at = None
+            if raw_time:
+                local_time = datetime.fromisoformat(raw_time)
+                if local_time.tzinfo is not None:
+                    raise ValueError("Expected local capture time")
+                captured_at = local_time.replace(tzinfo=GEMMA_CAPTURE_ZONE)
+        except ValueError:
+            return self.send_json({"error": "Invalid upload size or capture time."}, HTTPStatus.BAD_REQUEST)
+        if not 0 < length <= MAX_TEST_BYTES:
+            return self.send_json({"error": "Choose a video no larger than 25 MiB."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        if not GEMMA_TEST_SLOT.acquire(blocking=False):
+            return self.send_json({"error": "A Gemma clip test is already running."}, HTTPStatus.TOO_MANY_REQUESTS)
+        try:
+            self.connection.settimeout(30)
+            status, result = assess_test_clip(self.rfile, length, captured_at)
+            return self.send_assessment_content(json.dumps(result).encode("utf-8"), "application/json", status)
+        finally:
+            GEMMA_TEST_SLOT.release()
 
     def handle_clip_test(self, parsed):
         import shutil
@@ -1777,6 +1810,20 @@ INDEX_HTML = r"""<!doctype html>
         <div class="actions"><button id="clipTestStart" type="button">Run test</button></div>
         <div id="clipTestStatus" class="status" role="status">No test running.</div>
         <div id="clipTestResults"></div>
+      </section>
+
+      <section>
+        <h2>Test a clip with Gemma</h2>
+        <p class="status">Gemma samples frames across the clip. This test is temporary and sends no WhatsApp notification.</p>
+        <form id="gemmaTestForm">
+          <label for="gemmaTestFile">Video (up to 25 MiB)</label>
+          <input id="gemmaTestFile" type="file" accept=".mp4,.mov,.avi,.mkv,.m4v,.webm,video/*" required>
+          <label for="gemmaTestTime">Recording time in South Africa (optional)</label>
+          <input id="gemmaTestTime" type="datetime-local" step="1">
+          <div class="actions"><button id="gemmaTestSubmit" type="submit">Analyze with Gemma</button></div>
+        </form>
+        <div id="gemmaTestStatus" class="status" role="status"></div>
+        <div id="gemmaTestResult"></div>
       </section>
 
       <section>
@@ -2619,6 +2666,57 @@ INDEX_HTML = r"""<!doctype html>
         if (!response.ok) throw new Error(data.error || 'Clip upload failed.');
         renderClipTest(data.job);
       } catch (error) { $('clipTestStatus').textContent = error.message; $('clipTestStart').disabled = false; }
+    });
+
+    $('gemmaTestForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const file = $('gemmaTestFile').files[0];
+      const status = $('gemmaTestStatus'), result = $('gemmaTestResult'), button = $('gemmaTestSubmit');
+      result.replaceChildren();
+      if (!file || !file.size || file.size > 25 * 1024 * 1024) {
+        status.textContent = 'Choose a video no larger than 25 MiB.';
+        return;
+      }
+      const query = new URLSearchParams();
+      if ($('gemmaTestTime').value) query.set('recorded_at', $('gemmaTestTime').value);
+      button.disabled = true;
+      status.textContent = 'Uploading the clip and waiting for Gemma…';
+      try {
+        const response = await fetch(`/api/gemma-clip-test?${query}`, {
+          method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: file,
+        });
+        const verdict = await response.json();
+        if (!response.ok) throw new Error(verdict.error || 'Gemma could not analyze this clip.');
+        const text = (tag, value) => {
+          const node = document.createElement(tag);
+          node.textContent = value;
+          return node;
+        };
+        result.append(
+          text('h3', verdict.suspicious ? 'Suspicious' : 'Not suspicious'),
+          text('p', verdict.scenario), text('p', verdict.reasoning), text('p', `Model: ${verdict.model}`),
+        );
+        const prompt = document.createElement('details');
+        prompt.append(text('summary', 'Prompt sent to Gemma'), text('p', verdict.prompt));
+        result.append(prompt);
+        const gallery = document.createElement('div');
+        gallery.className = 'assessment-frames';
+        for (const frame of verdict.frames) {
+          const figure = document.createElement('figure');
+          const image = document.createElement('img');
+          const label = `Sample at ${frame.seconds.toFixed(2)} s`;
+          image.src = `data:image/jpeg;base64,${frame.jpeg}`;
+          image.alt = label;
+          figure.append(image, text('figcaption', label));
+          gallery.append(figure);
+        }
+        result.append(gallery);
+        status.textContent = 'Assessment complete.';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
     });
 
     async function pollHealth() {
