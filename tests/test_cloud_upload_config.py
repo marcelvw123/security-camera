@@ -1,3 +1,4 @@
+import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,3 +47,25 @@ class CloudUploadConfigTests(unittest.TestCase):
                     complete_clip_upload(config, 'clip_123', clip, details, metadata)
                     self.assertEqual(post.call_args.args[1], '/clips/clip_123/complete')
                     self.assertEqual(post.call_args.args[2][field], expected)
+
+    def test_original_jpeg_is_preferred_and_invalid_jpeg_falls_back_to_clip_index(self):
+        config = CloudUploadConfig('https://example.test', 'device', 'token')
+        details = {'blob_url': 'https://example.test/clip.mp4'}
+        with tempfile.TemporaryDirectory() as directory, patch('cloud_upload.post_json') as post:
+            clip = Path(directory) / 'clip.mp4'
+            clip.touch()
+            original = clip.with_suffix('.vlm.jpg')
+            jpeg = b'\xff\xd8original\xff\xd9'
+            original.write_bytes(jpeg)
+            metadata = {'detection_frame_jpeg_path': original, 'detection_frame_index': 37}
+            self.assertTrue(build_upload_url_request(config, clip, 'video/mp4', metadata).keys().isdisjoint(metadata))
+            complete_clip_upload(config, 'clip_123', clip, details, metadata)
+            sent = post.call_args.args[2]
+            self.assertEqual(base64.b64decode(sent['detection_frame_jpeg']), jpeg)
+            self.assertNotIn('detection_frame_index', sent)
+
+            original.write_bytes(b'corrupt image')
+            complete_clip_upload(config, 'clip_123', clip, details, metadata)
+            sent = post.call_args.args[2]
+            self.assertEqual(sent['detection_frame_index'], 37)
+            self.assertNotIn('detection_frame_jpeg', sent)

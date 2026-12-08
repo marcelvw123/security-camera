@@ -4,7 +4,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import cv2
 import numpy as np
+from cloud_upload import alert_frame_path
 from moving_object_gate import MovingObjectGate
 from notification_scenarios import count_people, crop_person_supported, evaluate_person_scenario, motion_scenario_people
 from object_detection import ObjectClipRecorder
@@ -135,6 +137,7 @@ class NotificationScenarioTests(unittest.TestCase):
 
     def test_only_matching_scenario_queues_short_object_clip(self):
         frame=np.zeros((100,100,3),np.uint8)
+        detection_frame=np.full((480,640,3), 200, np.uint8)
         cases=[('day_single','2026-11-20T12:00:00+02:00',1,False),
                ('night_single','2026-11-20T22:00:00+02:00',1,True),
                ('day_two','2026-11-20T12:00:00+02:00',2,True)]
@@ -148,14 +151,22 @@ class NotificationScenarioTests(unittest.TestCase):
                 detections=[('person',[5,5,20,50],.9)]
                 if count==2:detections.append(('person',[25,5,40,50],.8))
                 detector=MagicMock()
-                detector.take.return_value=(1,100,detections,frame,{'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}],
+                detector.take.return_value=(1,100,detections,detection_frame,{'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}],
                                               'full_frame_ran':True,'captured_at':time,
                                               'full_frame_detections':[person(d[1]) for d in detections]})
                 recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0,
                                             alert_camera='Front camera')
                 recorder.observe(frame,1,True,[(5,5,15,45)])
                 recorder.close()
-                if should_send:queue.assert_called_once_with(path,'Front camera',['person'])
-                else:queue.assert_not_called()
+                snapshot = alert_frame_path(path)
+                if should_send:
+                    queue.assert_called_once_with(path,'Front camera',['person'])
+                    image = cv2.imread(str(snapshot))
+                    self.assertIsNotNone(image)
+                    self.assertEqual(image.shape, detection_frame.shape)
+                    self.assertGreater(image.mean(), 190)
+                else:
+                    queue.assert_not_called()
+                    self.assertFalse(snapshot.exists())
 
 if __name__ == '__main__':unittest.main()

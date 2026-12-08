@@ -598,6 +598,11 @@ class ObjectClipRecorder:
                     self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
                     start_metadata(self.writer.path)
+                    if exact_trigger is not None:
+                        from object_alerts import alerts_enabled
+                        if alerts_enabled():
+                            from cloud_upload import save_alert_frame
+                            save_alert_frame(self.writer.path, captured)
                     self.end_time, self.next_frame = now + self.seconds, now
                     self.next_disk_check = now + 5
                     self.status_callback(True)
@@ -684,7 +689,8 @@ class ObjectClipRecorder:
                 finish_metadata(writer.path, trigger_offset_seconds=offset,
                                 trigger_frame_index=round(offset * self.fps) if isinstance(offset, (float, int)) else None)
                 self.status_callback(False)
-            if saved and self.send_alerts and os.getenv('WHATSAPP_OBJECT_ALERTS_ENABLED', '').lower() in ('1', 'true', 'yes', 'on'):
+            from object_alerts import alerts_enabled
+            if saved and self.send_alerts and alerts_enabled():
                 metadata = load_metadata(writer.path)
                 if metadata and metadata.get('alert_objects'):
                     from object_alerts import queue_object_alert

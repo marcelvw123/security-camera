@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 from alert_outbox import AlertOutbox
-from cloud_upload import upload_clip
+from cloud_upload import alert_frame_path, upload_clip
 from motion_clip_metadata import load_metadata
 from video_compat import ffmpeg_executable
 
@@ -16,6 +16,10 @@ _wakeup = threading.Event()
 _started = False
 _outbox = None
 _on_accepted = None
+
+
+def alerts_enabled():
+    return os.getenv('WHATSAPP_OBJECT_ALERTS_ENABLED', '').lower() in ('1', 'true', 'yes', 'on')
 
 
 def get_outbox():
@@ -91,6 +95,9 @@ def _send(clip_path, camera, labels):
             metadata['created_at'] = event['captured_at']
         if 'detection_frame_index' in event:
             metadata['detection_frame_index'] = event['detection_frame_index']
+    frame = alert_frame_path(clip_path)
+    if frame.is_file():
+        metadata['detection_frame_jpeg_path'] = frame
     with tempfile.TemporaryDirectory(prefix='securitycamera-alert-') as folder:
         video = Path(folder) / clip_path.name
         command = [ffmpeg, '-y', '-loglevel', 'error', '-i', str(clip_path), '-an',
@@ -105,4 +112,8 @@ def _send(clip_path, camera, labels):
         if not upload_clip(str(video), metadata):
             logging.error('WhatsApp object alert upload failed: %s', clip_path)
             return False
-        return True
+    try:
+        frame.unlink(missing_ok=True)
+    except OSError:
+        logging.warning('Could not remove the uploaded alert detection image')
+    return True

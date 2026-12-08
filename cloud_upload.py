@@ -5,6 +5,8 @@ import logging
 import mimetypes
 import os
 import threading
+import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,7 @@ from app_config import load_dotenv
 
 DEFAULT_TIMEOUT_SECONDS = 120
 UPLOAD_URL_ENDPOINT = "/clips/upload-url"
+MAX_DETECTION_JPEG_BYTES = 512 * 1024
 
 
 @dataclass(frozen=True)
@@ -132,7 +135,7 @@ def build_upload_url_request(
         "size_bytes": upload_file_path.stat().st_size,
         "created_at": datetime.now(timezone.utc).isoformat(),
         **{key: value for key, value in metadata.items()
-           if key not in ("detection_frame_index", "detection_frame_path")},
+           if key not in ("detection_frame_index", "detection_frame_path", "detection_frame_jpeg_path")},
     }
     if container:
         payload["container"] = container
@@ -223,13 +226,38 @@ def complete_clip_upload(
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
     metadata = metadata or {}
-    if metadata.get("detection_frame_index") is not None:
-        payload["detection_frame_index"] = metadata["detection_frame_index"]
-    elif metadata.get("detection_frame_path") is not None:
+    image = None
+    if metadata.get("detection_frame_jpeg_path") is not None:
+        try:
+            with Path(metadata["detection_frame_jpeg_path"]).open("rb") as source:
+                jpeg = source.read(MAX_DETECTION_JPEG_BYTES + 1)
+            if (4 <= len(jpeg) <= MAX_DETECTION_JPEG_BYTES
+                    and jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")):
+                image = base64.b64encode(jpeg).decode("ascii")
+        except OSError:
+            logging.warning("Unable to read the original detection image")
+    if image is None and metadata.get("detection_frame_path") is not None:
         image = encode_detection_frame(metadata["detection_frame_path"])
-        if image:
-            payload["detection_frame_jpeg"] = image
+    if image:
+        payload["detection_frame_jpeg"] = image
+    elif metadata.get("detection_frame_index") is not None:
+        payload["detection_frame_index"] = metadata["detection_frame_index"]
     return post_json(config, f"/clips/{clip_id}/complete", payload)
+
+
+def encode_detection_jpeg(frame):
+    import cv2
+
+    height, width = frame.shape[:2]
+    scale = 768 / max(height, width)
+    if scale < 1:
+        frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
+                           interpolation=cv2.INTER_AREA)
+    for quality in (90, 80):
+        ok, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if ok and jpeg.nbytes <= MAX_DETECTION_JPEG_BYTES:
+            return jpeg.tobytes()
+    return None
 
 
 def encode_detection_frame(path):
@@ -238,15 +266,36 @@ def encode_detection_frame(path):
     try:
         frame = cv2.imread(str(path))
         if frame is not None:
-            height, width = frame.shape[:2]
-            scale = 768 / max(height, width)
-            if scale < 1:
-                frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
-                                   interpolation=cv2.INTER_AREA)
-            ok, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            if ok and jpeg.nbytes <= 512 * 1024:
-                return base64.b64encode(jpeg.tobytes()).decode("ascii")
+            jpeg = encode_detection_jpeg(frame)
+            if jpeg:
+                return base64.b64encode(jpeg).decode("ascii")
     except cv2.error:
         pass
     logging.warning("Unable to encode the alert detection frame")
     return None
+
+
+def alert_frame_path(clip_path):
+    return Path(str(clip_path) + ".vlm.jpg")
+
+
+def save_alert_frame(clip_path, frame):
+    """Keep the detector's original pixels for the queued clip upload."""
+    import cv2
+
+    target = alert_frame_path(clip_path)
+    temporary = None
+    try:
+        jpeg = encode_detection_jpeg(frame)
+        if jpeg is None:
+            raise OSError("JPEG encoder failed")
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".vlm-frame-", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(jpeg)
+        temporary.replace(target)
+    except (OSError, cv2.error):
+        logging.warning("Could not save the original alert detection image")
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
