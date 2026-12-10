@@ -128,7 +128,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 MEDIA_FOLDERS = {
     "clips": {
-        "label": "Clips",
+        "label": "Motion clips",
         "path": OUTPUT_DIR,
         "extensions": VIDEO_EXTENSIONS,
         "type": "video",
@@ -1855,7 +1855,7 @@ INDEX_HTML = r"""<!doctype html>
       mediaPage: 0,
       mediaHasMore: false,
       mediaFolders: [
-        { key: "clips", label: "Clips", type: "video" }
+        { key: "clips", label: "Motion clips", type: "video" }
       ],
       activeMediaFolder: "clips",
       defaults: null
@@ -2042,7 +2042,7 @@ INDEX_HTML = r"""<!doctype html>
       list.innerHTML = state.mediaItems.map((item) => `
         <div class="clip-item">
           <div class="clip-title">${escapeHtml(item.name)}${item.detection_title ? ` — ${escapeHtml(item.detection_title)}` : ''}</div>
-          <div class="clip-meta">${escapeHtml(formatDateTime(item.modified))} · ${escapeHtml(formatBytes(item.size))}</div>
+          <div class="clip-meta">${escapeHtml(formatDateTime(item.modified))} · ${escapeHtml(formatBytes(item.size))}${state.activeMediaFolder === "clips" ? (item.archive_id ? " · Cloud archive" : " · On Pi") : ""}</div>
           ${item.delivery_status ? `<div class="clip-meta">WhatsApp queue: ${escapeHtml(item.delivery_status)}${item.delivery_status === 'accepted' ? ' (provider accepted; delivery not confirmed)' : ''}</div>` : ''}
           ${(item.alert_reasons || []).length ? `<div class="clip-meta">Alert eligible: ${escapeHtml(item.alert_reasons.join('; '))}</div>` : ''}
           ${(item.alert_decisions || []).length ? `<div class="clip-meta">Detection checks: ${escapeHtml(item.alert_decisions.join('; '))}</div>` : ''}
