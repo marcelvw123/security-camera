@@ -33,6 +33,7 @@ from archive_client import archive_request, list_archive
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
 from network_guess import likely_dvr_ip
 from motion_difference import FrameDifferenceMotion
+from motion_crop import validate_priority_areas
 from object_detection import LocalVehicleVerifier
 from motion_clip_metadata import load_metadata, title_for_metadata
 from security_camera_core import (
@@ -127,13 +128,19 @@ def load_exclusion_map(settings_file=None):
         if not isinstance(data, dict):
             raise ValueError("Invalid saved exclusion settings")
         for areas in data.values():
-            FrameDifferenceMotion.validate_exclusions(areas)
+            if settings_file == INSTANT_HUMAN_FILE:
+                validate_priority_areas(areas, MAX_PRIORITY_AREAS)
+            else:
+                FrameDifferenceMotion.validate_exclusions(areas)
         return data
 
 
 def save_camera_exclusions(source_id, areas, settings_file=None):
     settings_file = settings_file or EXCLUSIONS_FILE
-    FrameDifferenceMotion.validate_exclusions(areas)
+    if settings_file == INSTANT_HUMAN_FILE:
+        validate_priority_areas(areas, MAX_PRIORITY_AREAS)
+    else:
+        FrameDifferenceMotion.validate_exclusions(areas)
     with EXCLUSIONS_LOCK:
         data = load_exclusion_map(settings_file)
         data[source_id] = areas
@@ -1144,7 +1151,9 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         try:
             save_camera_exclusions(source_id, areas, INSTANT_HUMAN_FILE)
             worker.set_instant_human_areas(areas)
-        except (ValueError, OSError):
+        except ValueError as exc:
+            return self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except OSError:
             logging.exception("Could not save the priority areas")
             return self.send_json({"error": "Could not save the priority areas."}, HTTPStatus.BAD_REQUEST)
         self.send_json({"source_id": source_id, "instant_human_areas": worker.current_instant_human_areas()})
@@ -2292,7 +2301,35 @@ INDEX_HTML = r"""<!doctype html>
     function zoneSnapshot() { return zoneAreas.map((area) => [...area]); }
     function zoneRemember() { zoneHistory.push(zoneSnapshot()); if (zoneHistory.length > 30) zoneHistory.shift(); }
     const zoneClamp = (value, low, high) => Math.max(low, Math.min(high, value));
+    function zonePolygon(area) {
+      if (area.length !== 4) return [...area];
+      const [x,y,w,h] = area, right = Math.min(1, x+w), bottom = Math.min(1, y+h);
+      return [x,y,right,y,right,bottom,x,bottom];
+    }
+    function zoneVertices(area) {
+      const points = [];
+      for (let i=0; i<area.length; i+=2) points.push([area[i], area[i+1]]);
+      return points;
+    }
+    function zoneContains(area, [x,y]) {
+      const points = zoneVertices(area);
+      let inside = false;
+      points.forEach(([ax,ay], i) => {
+        const [bx,by] = points[(i+1) % points.length];
+        if ((ay>y) !== (by>y) && x < ax+(y-ay)*(bx-ax)/(by-ay)) inside = !inside;
+      });
+      return inside;
+    }
     function zoneHandles(area) {
+      if (zoneMode === 'instant') {
+        const points = zoneVertices(area);
+        const corners = points.map(([x,y], i) => [i,x,y,'vertex']);
+        const midpoints = points.map(([x,y], i) => {
+          const [nextX,nextY] = points[(i+1) % points.length];
+          return [i+1,(x+nextX)/2,(y+nextY)/2,'insert'];
+        });
+        return points.length < 12 ? corners.concat(midpoints) : corners;
+      }
       const [x,y,w,h] = area;
       return [['nw',x,y],['n',x+w/2,y],['ne',x+w,y],['e',x+w,y+h/2],
               ['se',x+w,y+h],['s',x+w/2,y+h],['sw',x,y+h],['w',x,y+h/2]];
@@ -2300,12 +2337,16 @@ INDEX_HTML = r"""<!doctype html>
     function zoneHit(point) {
       const canvas = $('zoneCanvas'), rect = canvas.getBoundingClientRect();
       if (zoneSelected >= 0 && zoneAreas[zoneSelected]) {
-        for (const [name,x,y] of zoneHandles(zoneAreas[zoneSelected])) {
+        for (const [name,x,y,type = 'resize'] of zoneHandles(zoneAreas[zoneSelected])) {
           if (Math.abs(point[0]-x)*rect.width <= 10 && Math.abs(point[1]-y)*rect.height <= 10)
-            return {type:'resize', index:zoneSelected, handle:name};
+            return {type, index:zoneSelected, handle:name};
         }
       }
       for (let i=zoneAreas.length-1; i>=0; i--) {
+        if (zoneMode === 'instant') {
+          if (zoneContains(zoneAreas[i], point)) return {type:'move', index:i};
+          continue;
+        }
         const [x,y,w,h] = zoneAreas[i];
         if (point[0]>=x && point[0]<=x+w && point[1]>=y && point[1]<=y+h) return {type:'move', index:i};
       }
@@ -2314,7 +2355,22 @@ INDEX_HTML = r"""<!doctype html>
 
     function applyZoneAction(point) {
       if (!zoneAction || zoneAction.type === 'draw') return;
-      const a = zoneAction, [x,y,w,h] = a.original;
+      const a = zoneAction;
+      if (zoneMode === 'instant') {
+        const polygon = [...a.original];
+        if (a.type === 'move') {
+          const points = zoneVertices(polygon);
+          const xs = points.map(([x]) => x), ys = points.map(([,y]) => y);
+          const dx = zoneClamp(point[0]-a.start[0], -Math.min(...xs), 1-Math.max(...xs));
+          const dy = zoneClamp(point[1]-a.start[1], -Math.min(...ys), 1-Math.max(...ys));
+          zoneAreas[a.index] = points.flatMap(([x,y]) => [zoneClamp(x+dx,0,1), zoneClamp(y+dy,0,1)]);
+        } else {
+          polygon.splice(2*a.handle, a.type === 'insert' ? 0 : 2, ...point);
+          zoneAreas[a.index] = polygon;
+        }
+        return;
+      }
+      const [x,y,w,h] = a.original;
       if (a.type === 'move') {
         const nx = zoneClamp(x + point[0] - a.start[0], 0, 1-w);
         const ny = zoneClamp(y + point[1] - a.start[1], 0, 1-h);
@@ -2339,19 +2395,34 @@ INDEX_HTML = r"""<!doctype html>
       const canvas = $("zoneCanvas"), ctx = canvas.getContext("2d");
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       const draw = (area, draft = false) => {
-        const [x,y,w,h] = area;
         ctx.fillStyle = draft ? "rgba(255, 190, 30, .35)" : "rgba(225, 48, 48, .35)";
         ctx.strokeStyle = draft ? "#ffbd1a" : "#ff4747";
         ctx.lineWidth = 4;
+        if (zoneMode === 'instant') {
+          ctx.beginPath();
+          zoneVertices(zonePolygon(area)).forEach(([x,y], i) => {
+            if (i === 0) ctx.moveTo(x*canvas.width, y*canvas.height);
+            else ctx.lineTo(x*canvas.width, y*canvas.height);
+          });
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          return;
+        }
+        const [x,y,w,h] = area;
         ctx.fillRect(x*canvas.width, y*canvas.height, w*canvas.width, h*canvas.height);
         ctx.strokeRect(x*canvas.width, y*canvas.height, w*canvas.width, h*canvas.height);
       };
       zoneAreas.forEach((area) => draw(area));
       if (zoneSelected >= 0 && zoneAreas[zoneSelected]) {
         ctx.fillStyle = '#fff'; ctx.strokeStyle = '#b42318'; ctx.lineWidth = 3;
-        for (const [,x,y] of zoneHandles(zoneAreas[zoneSelected])) {
+        for (const [,x,y,type] of zoneHandles(zoneAreas[zoneSelected])) {
           const px=x*canvas.width, py=y*canvas.height;
-          ctx.fillRect(px-8,py-8,16,16); ctx.strokeRect(px-8,py-8,16,16);
+          if (type === 'insert') {
+            ctx.beginPath(); ctx.arc(px, py, 6, 0, 2*Math.PI); ctx.fill(); ctx.stroke();
+          } else {
+            ctx.fillRect(px-8,py-8,16,16); ctx.strokeRect(px-8,py-8,16,16);
+          }
         }
       }
       if (zoneStart && zoneCurrent) draw(zoneRectangle(zoneStart, zoneCurrent), true);
@@ -2374,13 +2445,13 @@ INDEX_HTML = r"""<!doctype html>
       if (!preview || !preview.previewEnabled) return;
       zoneCamera = sourceId;
       zoneMode = mode;
-      zoneAreas = mode === 'vehicle' ? [[...(preview.vehicleArea || [0,0,1,1])]] : mode === 'instant' ? (preview.instantHumanAreas || []).map((area) => [...area]) : (preview.excludedAreas || []).map((area) => [...area]);
+      zoneAreas = mode === 'vehicle' ? [[...(preview.vehicleArea || [0,0,1,1])]] : mode === 'instant' ? (preview.instantHumanAreas || []).map(zonePolygon) : (preview.excludedAreas || []).map((area) => [...area]);
       zoneSelected = zoneAreas.length - 1;
       savedPriorityAreas = mode === 'instant' ? JSON.stringify(zoneAreas) : "";
       zoneAction = null; zoneHistory = [];
       zoneStart = zoneCurrent = null;
       $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : mode === 'instant' ? 'Restricted priority areas' : 'Excluded areas'} — ${preview.label}`;
-      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Draw up to four daytime alert areas inside the property. From 23:00 to 05:00 South Africa time, the whole view is a priority area. Person alerts require two matching detections.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
+      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Drag to draw up to four areas. Drag inside to move it, a square handle to reposition a corner, or a round handle to add a corner. From 23:00 to 05:00 South Africa time, the whole view is a priority area.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
       $("zoneImage").src = `/preview/${encodeURIComponent(sourceId)}`;
       $("zoneDialog").showModal();
       drawZones();
@@ -2416,7 +2487,7 @@ INDEX_HTML = r"""<!doctype html>
         const area = zoneRectangle(zoneStart, zonePoint(event));
         if (area[2] >= .005 && area[3] >= .005) {
           if (zoneMode === 'vehicle') zoneAreas = [area];
-          else if (zoneAreas.length < (zoneMode === 'instant' ? 4 : 20)) zoneAreas.push(area);
+          else if (zoneAreas.length < (zoneMode === 'instant' ? 4 : 20)) zoneAreas.push(zoneMode === 'instant' ? zonePolygon(area) : area);
           else $("zoneStatus").textContent = 'Remove an area before adding another.';
           zoneSelected = zoneAreas.length - 1;
         } else zoneHistory.pop();
@@ -2447,9 +2518,10 @@ INDEX_HTML = r"""<!doctype html>
         if (mode === 'instant') {
           renderPreviews();
           if (zoneCamera === camera && zoneMode === mode) {
-            savedPriorityAreas = JSON.stringify(data.instant_human_areas);
+            const saved = data.instant_human_areas.map(zonePolygon);
+            savedPriorityAreas = JSON.stringify(saved);
             if (!zoneAction && JSON.stringify(zoneAreas) === JSON.stringify(areas)) {
-              zoneAreas = data.instant_human_areas.map(area => [...area]);
+              zoneAreas = saved;
               zoneHistory = [];
             }
             drawZones();

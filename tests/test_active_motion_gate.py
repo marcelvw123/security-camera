@@ -43,6 +43,23 @@ class ActiveMotionGateTests(unittest.TestCase):
                 self.assertEqual(details['instant_people_by_area'], [[person], [person], []])
                 self.assertEqual(sum(label == 'person' for label, _, _ in detections), 1)
 
+    def test_priority_polygon_uses_foot_position_in_concave_shape(self):
+        from object_detection import PriorityAreaGate, process_detector_sample
+
+        frame = np.zeros((100, 100, 3), np.uint8)
+        areas = [[.1, .1, .8, .1, .8, .8, .5, .4, .1, .8]]
+        inside = {'label': 'person', 'box': [14, 40, 26, 60], 'confidence': .9}
+        in_notch = {'label': 'person', 'box': [45, 20, 55, 60], 'confidence': .9}
+        gate = PriorityAreaGate()
+        with patch('object_detection.predict_full_frame', return_value=[inside, in_notch]):
+            for timestamp in (1, 2):
+                _, details = process_detector_sample(
+                    MagicMock(), frame, 'motion', [(10, 10, 80, 80)], '2026-11-20T12:00:00+02:00', areas)
+                self.assertEqual(details['instant_people_by_area'], [[inside]])
+                events = gate.update(areas, timestamp, details)
+        self.assertEqual(events[0]['triggered_priority_areas'], areas)
+        self.assertEqual(events[0]['person_count'], 1)
+
     def test_full_scene_priority_starts_at_23_and_ends_at_05(self):
         from object_detection import PriorityAreaGate, process_detector_sample
 

@@ -137,6 +137,25 @@ class MotionWebTests(unittest.TestCase):
             self.assertEqual(worker.current_exclusions(),[])
             self.assertEqual(webapp.load_exclusion_map()['camera:1'],[])
 
+    def test_polygon_priority_area_persists_with_legacy_rectangles(self):
+        worker = webapp.WorkerState('camera:1', 'Camera 1', MagicMock(), MagicMock(), 'camera')
+        handler = MagicMock()
+        rectangle = [.1, .2, .3, .4]
+        polygon = [.1, .1, .8, .1, .8, .8, .5, .4, .1, .8]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            webapp, 'INSTANT_HUMAN_FILE', Path(directory) / 'priority.json'
+        ), patch.object(webapp, 'APP_STATE') as state:
+            state.get_worker.return_value = worker
+            handler.read_json.return_value = {'source_id': 'camera:1', 'instant_human_areas': [rectangle, polygon]}
+            webapp.SecurityCameraWebHandler.handle_stream_instant_human_area(handler)
+            self.assertEqual(worker.current_instant_human_areas(), [rectangle, polygon])
+            self.assertEqual(webapp.load_exclusion_map(webapp.INSTANT_HUMAN_FILE)['camera:1'], [rectangle, polygon])
+
+            handler.read_json.return_value['instant_human_areas'] = [[.1, .1, .8, .8, .1, .8, .7, .1]]
+            webapp.SecurityCameraWebHandler.handle_stream_instant_human_area(handler)
+            self.assertEqual(handler.send_json.call_args.args[1], HTTPStatus.BAD_REQUEST)
+            self.assertEqual(worker.current_instant_human_areas(), [rectangle, polygon])
+
     def test_failed_save_does_not_change_live_areas(self):
         worker=webapp.WorkerState('camera:1','Camera 1',MagicMock(),MagicMock(),'camera',excluded_areas=[[0,0,.1,.1]])
         handler=MagicMock()

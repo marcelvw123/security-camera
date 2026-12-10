@@ -36,16 +36,86 @@ def detect_motion_crop(model, frame, crop, classes=(0, 2, 3, 5, 7)):
     return detections
 
 
+def polygon_vertices(area):
+    return list(zip(area[::2], area[1::2]))
+
+
+def polygon_edges(vertices):
+    return list(zip(vertices, vertices[1:] + vertices[:1]))
+
+
+def _cross(a, b, c):
+    return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+
+
+def _on_edge(a, b, point):
+    return (abs(_cross(a, b, point)) <= 1e-12
+            and all(min(u, v) <= w <= max(u, v) for u, v, w in zip(a, b, point)))
+
+
+def _edges_intersect(a, b, c, d):
+    return ((_cross(a, b, c) * _cross(a, b, d) < 0 and _cross(c, d, a) * _cross(c, d, b) < 0)
+            or _on_edge(a, b, c) or _on_edge(a, b, d)
+            or _on_edge(c, d, a) or _on_edge(c, d, b))
+
+
+def validate_priority_areas(areas, max_areas):
+    """Accept legacy rectangles and simple polygons with normalized vertices."""
+    from motion_difference import FrameDifferenceMotion
+    if not isinstance(areas, list) or len(areas) > max_areas:
+        raise ValueError(f"Draw up to {max_areas} priority areas.")
+    for area in areas:
+        if not isinstance(area, list):
+            raise ValueError("Invalid priority area.")
+        if len(area) == 4:
+            FrameDifferenceMotion.validate_exclusions([area])
+            continue
+        if not 6 <= len(area) <= 24 or len(area) % 2 or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1
+            for value in area
+        ):
+            raise ValueError("Use 3 to 12 corners inside the camera view.")
+        vertices = polygon_vertices(area)
+        edges = polygon_edges(vertices)
+        if len(set(vertices)) != len(vertices) or abs(sum(_cross((0, 0), a, b) for a, b in edges)) <= 1e-8:
+            raise ValueError("The priority area must enclose a region with distinct corners.")
+        for index, (a, b) in enumerate(edges):
+            c = vertices[(index+2) % len(vertices)]
+            if _on_edge(a, b, c) or _on_edge(b, c, a):
+                raise ValueError("Move overlapping priority area edges apart.")
+            for other in range(index+2, len(edges)):
+                if (index, other) != (0, len(edges)-1) and _edges_intersect(a, b, *edges[other]):
+                    raise ValueError("Move priority area corners so edges do not cross.")
+
+
+def _point_in_polygon(x, y, edges):
+    inside = False
+    for a, b in edges:
+        if _on_edge(a, b, (x, y)):
+            return True
+        if (a[1] > y) != (b[1] > y) and x < a[0] + (y-a[1])*(b[0]-a[0])/(b[1]-a[1]):
+            inside = not inside
+    return inside
+
+
 def people_in_area(detections, frame_shape, area):
     """Use the bottom-center of each person box as its position on the ground."""
     height, width = frame_shape[:2]
-    x, y, w, h = (area[0]*width, area[1]*height, area[2]*width, area[3]*height)
+    edges = polygon_edges(polygon_vertices(area)) if len(area) != 4 else None
     people = []
     for person in detections:
         if person['label'] != 'person':
             continue
         x1, y1, x2, y2 = person['box']
-        if x1 < x2 and y1 < y2 and x <= (x1+x2)/2 < x+w and y <= y2 < y+h:
+        if x1 >= x2 or y1 >= y2:
+            continue
+        foot_x = (x1+x2)/2
+        if edges is None:
+            left, top, w, h = (area[0]*width, area[1]*height, area[2]*width, area[3]*height)
+            inside = left <= foot_x < left+w and top <= y2 < top+h
+        else:
+            inside = _point_in_polygon(foot_x/width, y2/height, edges)
+        if inside:
             people.append(person)
     return people
 
