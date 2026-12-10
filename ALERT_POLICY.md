@@ -1,6 +1,6 @@
 # Motion-first object detection
 
-On a running camera with its preview enabled, choose **Priority area** to draw up to four rectangles. A person whose detection box overlaps that area can trigger `instant_human` on the first qualifying inference sample at any time of day. Each area runs independently of motion exclusions and the overnight tracking requirement. Each area rearms after a clear sample at least two seconds after the last person detection. Clear all areas to disable the rule. WhatsApp delivery follows the existing alert clip upload workflow.
+On a running camera with its preview enabled, choose **Priority areas** to draw up to four rectangles. Priority areas use the same motion crop, moving-object gate, and person checks as the regular alert rules. One or more qualifying people in an area can trigger a priority alert at any hour. Each area has a 20-second alert cooldown. Clear all areas to disable priority alerts.
 
 ## Replay reviewed object labels
 

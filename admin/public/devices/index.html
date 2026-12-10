@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Registered devices | Camera Archive</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/devices/manage.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark small" aria-hidden="true">◉</span><div><strong>Camera Archive</strong><small>ADMIN CONSOLE</small></div></div>
+    <nav class="account" aria-label="Admin"><a href="/">Media library</a><a href="/devices/" aria-current="page">Devices</a><a href="/recipients/">Recipients</a><a href="/assessments/">VLM assessments</a><a href="/replay/">Replay suite</a></nav>
+  </header>
+  <main>
+    <div class="heading device-heading">
+      <div><h1>Registered devices</h1><p>Manage camera devices and their locations.</p></div>
+      <a id="device-add" href="?new" class="button primary" hidden>Register device</a>
+    </div>
+    <div class="layout device-layout">
+      <section aria-label="Devices">
+        <div id="device-list" class="items"></div>
+        <p id="device-list-status" class="note" role="status">Loading devices…</p>
+      </section>
+      <aside aria-labelledby="device-heading">
+        <h2 id="device-heading">Select a device</h2>
+        <form id="device-form" class="device-form" hidden>
+          <label>Device ID<input id="device-id" maxlength="100" required autocomplete="off"></label>
+          <label>Name<input id="device-name" maxlength="255" autocomplete="off"></label>
+          <label>Street name<input id="device-street" maxlength="255" autocomplete="off"></label>
+          <div class="device-location">
+            <label>Latitude<input id="device-lat" type="number" step="any" min="-90" max="90"></label>
+            <label>Longitude<input id="device-lon" type="number" step="any" min="-180" max="180"></label>
+          </div>
+          <p id="device-seen" class="note"></p>
+          <div class="device-actions">
+            <button id="device-save" type="submit" class="button primary">Save changes</button>
+            <button id="device-toggle" type="button" class="button secondary" hidden></button>
+          </div>
+        </form>
+        <p id="device-status" class="note" role="status"></p>
+        <form id="device-recipients" class="device-form" hidden>
+          <fieldset class="recipient-devices">
+            <legend>WhatsApp recipients</legend>
+            <p class="note">Applies to alerts from this registered device, including all its cameras.</p>
+            <div id="device-recipient-choices"></div>
+          </fieldset>
+          <div class="device-actions">
+            <button id="device-recipient-save" type="submit" class="button primary" hidden>Save recipients</button>
+            <a href="/recipients/">Manage people and phone numbers</a>
+          </div>
+          <p id="device-recipient-status" class="note" role="status"></p>
+        </form>
+        <section id="device-token-panel" class="device-token" hidden aria-labelledby="device-token-heading">
+          <h2 id="device-token-heading">Device registered</h2>
+          <p>Copy this token to the camera device now. It’s only shown here once.</p>
+          <label for="device-token">Device token</label>
+          <input id="device-token" type="text" readonly autocomplete="off" spellcheck="false">
+          <button id="device-copy" type="button" class="button secondary">Copy token</button>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

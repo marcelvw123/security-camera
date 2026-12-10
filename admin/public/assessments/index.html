@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VLM assessments | Camera Archive</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/assessment-view.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark small" aria-hidden="true">◉</span><div><strong>Camera Archive</strong><small>ADMIN CONSOLE</small></div></div>
+    <nav class="account" aria-label="Admin"><a href="/">Media library</a><a href="/devices/">Devices</a><a href="/recipients/">Recipients</a><a href="/assessments/" aria-current="page">VLM assessments</a><a href="/replay/">Replay suite</a></nav>
+  </header>
+  <main>
+    <div class="heading device-heading">
+      <h1>VLM assessments</h1>
+      <button type="button" class="button secondary" id="assessment-refresh">Refresh assessments</button>
+    </div>
+    <section class="assessment-panel" aria-label="Assessment results">
+      <p id="assessment-status" role="status"></p>
+      <div id="assessment-list"></div>
+      <div class="pager"><button type="button" class="button secondary" id="assessment-more" hidden>Show more</button></div>
+    </section>
+  </main>
+</body>
+</html>

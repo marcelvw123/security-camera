@@ -9,9 +9,11 @@ import { pipeline } from 'node:stream/promises';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseRange } from './range.js';
+import { deviceManagementRouter, deviceStore } from './device-management.js';
+import { recipientManagementRouter, recipientStore } from './recipient-management.js';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { once } from 'node:events';
@@ -70,7 +72,7 @@ app.use((req,res,next) => {
   }
  }
  const publicAsset = req.method === 'GET' && ['/style.css', '/app.js', '/assessment-view.js'].includes(req.path);
- const navigation = req.method === 'GET' && req.path === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
+ const navigation = req.method === 'GET' && ['/', '/assessments/'].includes(req.path) && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
  if (req.headers['sec-fetch-site'] === 'cross-site' && !publicAsset && !navigation) return res.sendStatus(403);
  next();
 });
@@ -80,6 +82,8 @@ const replayFixtureTypes = new Map([
  ['.mkv', 'video/x-matroska'], ['.avi', 'video/x-msvideo'],
 ]);
 const trainingClasses = new Set(['person', 'car', 'motorcycle', 'bus', 'truck']);
+const ffmpeg = process.env.ADMIN_FFMPEG_PATH?.trim() ||
+ ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find(existsSync) || 'ffmpeg';
 const runFfmpeg = promisify(execFile);
 function replayOffset(value) {
  return Number.isSafeInteger(value) && value >= 0 && value <= 86400000;
@@ -93,7 +97,7 @@ app.get('/replay/media/:id/frame', async (req, res, next) => {
       typeof raw !== 'string' || !/^\d+$/.test(raw) || !replayOffset(offset)) return res.sendStatus(400);
   const scenario = await replayManifest.read(id);
   if (!scenario?.clip?.blob) return res.sendStatus(404);
-  const {stdout} = await runFfmpeg('ffmpeg', ['-v','error','-ss',(offset / 1000).toFixed(3),'-i',
+  const {stdout} = await runFfmpeg(ffmpeg, ['-v','error','-ss',(offset / 1000).toFixed(3),'-i',
    `http://127.0.0.1:${port}/replay/media/${encodeURIComponent(id)}`,
    '-map','0:v:0','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'],
    {encoding:'buffer',timeout:30000,maxBuffer:25 * 1024 * 1024});
@@ -229,6 +233,8 @@ app.get('/api/clip-assessments/:clipId/frames/:frameOrder', async (req, res, nex
   return jpeg ? res.type('jpeg').send(jpeg) : res.sendStatus(404);
  } catch (error) { next(error); }
 });
+app.use('/api/devices', deviceManagementRouter(deviceStore(sql, pool)));
+app.use('/api/recipients', recipientManagementRouter(recipientStore(sql, pool)));
 app.get('/api/homes',async(req,res,next)=>{try {
  const result=await (await pool()).request().query(`SELECT DeviceId, Name, IsActive, LastSeenAt FROM dbo.Devices ORDER BY COALESCE(Name,DeviceId),DeviceId`);
  res.json(result.recordset);
@@ -402,7 +408,7 @@ app.get('/api/play/:source/:device/:id', async (req,res,next) => {
   directory=await mkdtemp(path.join(tmpdir(),'camera-play-'));
   if (res.destroyed) { await cleanup(); return; }
   output=path.join(directory,'clip.mp4');
-  const child=spawn('ffmpeg',['-nostdin','-loglevel','error','-rw_timeout','30000000','-i',url,'-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',output],{stdio:'ignore'});
+  const child=spawn(ffmpeg,['-nostdin','-loglevel','error','-rw_timeout','30000000','-i',url,'-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',output],{stdio:'ignore'});
   let forceStop;
   const stop=()=>{
    if (!child.kill('SIGTERM')) return;

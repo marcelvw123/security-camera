@@ -4,23 +4,60 @@ This application browses registered homes and their Azure-hosted media from your
 
 ## Start
 
-1. Install FFmpeg (with the `libx264` encoder) and make sure `ffmpeg` is on your PATH. From this directory, run `npm ci` the first time.
+1. Install FFmpeg (with the `libx264` encoder) and make sure `ffmpeg` is on your PATH. The admin service also checks the standard Homebrew locations. Set `ADMIN_FFMPEG_PATH` if FFmpeg is installed elsewhere. From this directory, run `npm ci` the first time.
 2. Run `npm start` and open http://127.0.0.1:3001 on your Mac. Press Ctrl+C in the terminal to stop it.
 
 By default the app reads the Azure SQL and storage settings from the adjacent `securitycamera.api/.env`. To use separate credentials, copy `.env.example` to `.env` in this directory and provide the overrides. A dedicated SQL principal with `SELECT` on `dbo.Devices`, `dbo.MediaArchive`, and `dbo.VideoClips` and a read-only blob credential are preferable. The app does not query device token hashes or modify media. Keep credentials private.
 
 Only verified archived media and uploaded legacy alert clips are shown. Alert clips are in their own filter, because some are copies of archive recordings. Archive timestamps indicate upload time rather than necessarily the time recorded. Camera names are shown when available; older archives only contain the name in the filename. Videos are converted to temporary browser-compatible MP4 files for playback and seeking. The app removes each temporary file when its playback response ends. The app logs device ID and source during playback.
 
-## Access from your phone
+## Registered devices
+
+Open **Devices** from the admin navigation. The page lists registered devices
+and lets you register a new device, edit its name and location, or deactivate
+and reactivate it. Deactivation blocks device API access and preserves the
+device's recordings and history.
+
+Device changes are available from the Mac and from the authenticated LAN
+console. The admin app gives you the generated device
+token once when registering. Copy it to the camera's `DEVICE_TOKEN` setting.
+Reactivation enables the device's existing token.
+
+The SQL connection needs `SELECT` access to `dbo.Devices`. For device changes,
+configure `ADMIN_MSSQL_CONNECTION_STRING` with an account that also has
+`INSERT` on `dbo.Devices` and `UPDATE` on its `Name`, `StreetName`,
+`GeoPoint`, `IsActive` and `UpdatedAt` columns. The device geography and
+street-name columns come from API migrations 012 and 013.
+
+
+## Notification recipients
+
+Open **Recipients** to manage names and WhatsApp phone numbers with country
+codes. Assign recipients under **Devices**. Assignments apply to the registered
+device and cover all its cameras. Deactivate a recipient
+to stop notifications and retain their device assignments for reactivation.
+Both editors are available through the authenticated LAN console.
+
+Apply API migration 021 to add recipient names. The admin SQL account needs
+read access to the devices and read and write access to the recipient tables
+`dbo.Users` and `dbo.DeviceUsers`.
+
+## Access from your phone or iPad
 
 Set `ADMIN_LAN_HOST` to the Mac's private Wi-Fi IPv4 address and `ADMIN_LAN_PASSWORD` to a unique password of at least 16 characters in the admin `.env`. Restart the app and open `http://<Mac-IP>:3001/` from the same subnet. The browser prompts for username `admin` and the configured password. Update the address and restart if the Mac gets a new IP.
 
 LAN access uses HTTP. Use it on trusted Wi-Fi and avoid forwarding the port on your router.
 
-## Replay suite
+## Review clips for replay
 
-Set `REPLAY_SCENARIOS_API_URL` and `REPLAY_SCENARIOS_TOKEN` in the admin server environment. The built-in suite uses the Python environment at `../.venv/bin/python`. Set `ADMIN_REPLAY_ROOT` and `ADMIN_REPLAY_PYTHON` for a separate checkout or interpreter.
+Open a recording and expand **Add to replay suite**. Pick the date and time shown at the start of the footage and choose the expected alert. The recording timezone defaults to South Africa. Optionally add notes or record a visibility window in seconds. Every saved replay case is automatically marked as a training candidate. The runner compares alert counts and types. The window is saved as a review annotation.
 
-Open **Replay suite** to view fixtures and run object checks. Use **Label frame** on an image, or **Play clip → Label this frame** to label selected timestamps. In the archive viewer, **Add to replay suite** copies the selected fixture to the private Azure training container and saves its case via the API. The replay process needs read access to `camera-replay-fixtures` through the replay settings in the camera checkout.
+**Save to replay manifest** pins the original Blob by ETag and SHA-256, copies the clip into the private `camera-replay-fixtures/training-clips/` folder, and links the first recorded archive evidence image when available. The app checks the training copy's SHA-256 before saving the case and reuses matching training copies on repeat saves. The Azure credential needs read access to the archive and read/write access to the private replay container.
 
-The Replay Runner lists the supported model files found under the camera project’s `models/` directory. Install `ncnn` in the replay Python environment to run the YOLO26s NCNN export. Use **Run case** for a single fixture or **Run suite** for the full set. Results keep extra detections visible and fail a case when a labeled object is missed at 30% box overlap.
+The button adds or updates the case in
+`../securitycamerapython/tests/fixtures/replay_manifest.json`. The default
+runner uses the pinned training copy directly.
+
+When the archive records the live trigger position, the case includes the
+capture time and the offset within the original video. Training still requires
+clean frames and human-reviewed bounding boxes.
