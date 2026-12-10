@@ -257,9 +257,8 @@ def predict_full_frame(model, frame):
 
 
 def priority_areas_for_sample(configured_areas, captured_at):
-    from notification_scenarios import local_capture_time
-    local_time = local_capture_time(captured_at)
-    if local_time is not None and (local_time.hour >= 21 or local_time.hour < 5):
+    from notification_scenarios import is_overnight, local_capture_time
+    if is_overnight(local_capture_time(captured_at)):
         return [[0, 0, 1, 1]], True
     return configured_areas or [], False
 

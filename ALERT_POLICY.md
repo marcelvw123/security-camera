@@ -2,7 +2,7 @@
 
 On a running camera with its preview enabled, choose **Restricted priority areas** to draw up to four rectangles. Draw them inside the property and leave public roads and sidewalks outside. Existing Priority Areas are used as restricted areas.
 
-Person alerts require two successive detections of a nearby person inside the same area within eight seconds. The bottom-center of the detection box determines where the person is standing. From 21:00 inclusive to 05:00 exclusive South Africa time, the full camera view is the priority area, even on cameras with no daytime areas configured. Detection and motion exclusions still apply.
+Person alerts require two successive detections of a nearby person inside the same area within eight seconds. The bottom-center of the detection box determines where the person is standing. From 23:00 inclusive to 05:00 exclusive South Africa time, the full camera view is the priority area, even on cameras with no daytime areas configured. Detection and motion exclusions still apply.
 
 ## Replay reviewed object labels
 

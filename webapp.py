@@ -2380,7 +2380,7 @@ INDEX_HTML = r"""<!doctype html>
       zoneAction = null; zoneHistory = [];
       zoneStart = zoneCurrent = null;
       $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : mode === 'instant' ? 'Restricted priority areas' : 'Excluded areas'} — ${preview.label}`;
-      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Draw up to four daytime alert areas inside the property. From 21:00 to 05:00 South Africa time, the whole view is a priority area. Person alerts require two matching detections.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
+      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Draw up to four daytime alert areas inside the property. From 23:00 to 05:00 South Africa time, the whole view is a priority area. Person alerts require two matching detections.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
       $("zoneImage").src = `/preview/${encodeURIComponent(sourceId)}`;
       $("zoneDialog").showModal();
       drawZones();

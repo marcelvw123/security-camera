@@ -92,6 +92,10 @@ def local_capture_time(captured_at):
     return captured_at.astimezone(LOCAL_TIMEZONE)
 
 
+def is_overnight(local_time):
+    return local_time is not None and (local_time.hour >= 23 or local_time.hour < 5)
+
+
 def evaluate_person_scenario(detections, captured_at):
     """Return a matching event; captured_at must include its time-zone offset."""
     local_time = local_capture_time(captured_at)
@@ -100,8 +104,8 @@ def evaluate_person_scenario(detections, captured_at):
     count = count_people(detections)
     if count >= 2:
         scenario, reason = 'two_or_more_people', f'{count} people detected'
-    elif count == 1 and (local_time.hour >= 21 or local_time.hour < 5):
-        scenario, reason = 'one_person_overnight', '1 person detected between 21:00 and 05:00'
+    elif count == 1 and is_overnight(local_time):
+        scenario, reason = 'one_person_overnight', '1 person detected between 23:00 and 05:00'
     else:
         return None
     return {'label': 'person', 'scenario': scenario, 'reason': reason, 'person_count': count,

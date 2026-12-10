@@ -24,10 +24,10 @@ class NotificationScenarioTests(unittest.TestCase):
 
     def test_one_person_at_overnight_boundaries(self):
         detections=[person([0,0,10,20])]
-        for time,expected in [('2026-11-20T20:59:59+02:00',False),('2026-11-20T21:00:00+02:00',True),
+        for time,expected in [('2026-11-20T22:59:59+02:00',False),('2026-11-20T23:00:00+02:00',True),
                               ('2026-11-21T04:59:59+02:00',True),('2026-11-21T05:00:00+02:00',False)]:
             self.assertEqual(bool(evaluate_person_scenario(detections,time)),expected,time)
-        self.assertTrue(evaluate_person_scenario(detections,'2026-11-20T19:00:00+00:00'))
+        self.assertTrue(evaluate_person_scenario(detections,'2026-11-20T21:00:00+00:00'))
 
     def test_two_people_any_time_and_no_vehicle_only_alert(self):
         two=[person([0,0,10,20]),person([20,0,30,20])]
@@ -139,7 +139,7 @@ class NotificationScenarioTests(unittest.TestCase):
         frame=np.zeros((100,100,3),np.uint8)
         detection_frame=np.full((480,640,3), 200, np.uint8)
         cases=[('day_single_inside','2026-11-20T12:00:00+02:00',1,True),
-               ('night_single','2026-11-20T22:00:00+02:00',1,True),
+               ('night_single','2026-11-20T23:00:00+02:00',1,True),
                ('day_two_outside','2026-11-20T12:00:00+02:00',2,False)]
         for name,time,count,should_send in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder, \

@@ -43,7 +43,7 @@ class ActiveMotionGateTests(unittest.TestCase):
                 self.assertEqual(details['instant_people_by_area'], [[person], [person], []])
                 self.assertEqual(sum(label == 'person' for label, _, _ in detections), 1)
 
-    def test_full_scene_priority_starts_at_21_and_ends_at_05(self):
+    def test_full_scene_priority_starts_at_23_and_ends_at_05(self):
         from object_detection import PriorityAreaGate, process_detector_sample
 
         frame = np.zeros((100, 100, 3), np.uint8)
@@ -52,10 +52,10 @@ class ActiveMotionGateTests(unittest.TestCase):
             with self.subTest(areas=areas), patch('object_detection.predict_full_frame', return_value=[person]):
                 gate = PriorityAreaGate()
                 for timestamp, captured_at, alert in (
-                    (1, '2026-11-20T18:59:59+00:00', False),
-                    (2, '2026-11-20T19:00:00+00:00', False),
-                    (3, '2026-11-20T19:00:01+00:00', True),
-                    (4, '2026-11-20T19:00:02+00:00', False),
+                    (1, '2026-11-20T20:59:59+00:00', False),
+                    (2, '2026-11-20T21:00:00+00:00', False),
+                    (3, '2026-11-20T21:00:01+00:00', True),
+                    (4, '2026-11-20T21:00:02+00:00', False),
                     (5, '2026-11-21T03:00:00+00:00', False),
                     (6, '2026-11-21T03:00:01+00:00', False),
                 ):
