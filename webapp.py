@@ -1147,7 +1147,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         if worker is None:
             return self.send_json({"error": "Camera is not running."}, HTTPStatus.NOT_FOUND)
         if not isinstance(areas, list) or len(areas) > MAX_PRIORITY_AREAS:
-            return self.send_json({"error": f"Draw up to {MAX_PRIORITY_AREAS} priority areas."}, HTTPStatus.BAD_REQUEST)
+            return self.send_json({"error": f"Draw up to {MAX_PRIORITY_AREAS} person priority areas."}, HTTPStatus.BAD_REQUEST)
         try:
             save_camera_exclusions(source_id, areas, INSTANT_HUMAN_FILE)
             worker.set_instant_human_areas(areas)
@@ -1155,7 +1155,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except OSError:
             logging.exception("Could not save the priority areas")
-            return self.send_json({"error": "Could not save the priority areas."}, HTTPStatus.BAD_REQUEST)
+            return self.send_json({"error": "Could not save the person priority areas."}, HTTPStatus.BAD_REQUEST)
         self.send_json({"source_id": source_id, "instant_human_areas": worker.current_instant_human_areas()})
 
     def handle_stream_vehicle_area(self):
@@ -2063,7 +2063,7 @@ INDEX_HTML = r"""<!doctype html>
               </button>
               ${preview.previewEnabled ? `<button class="secondary" data-zone-id="${encodeURIComponent(preview.sourceId)}">Excluded areas</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-vehicle-zone-id="${encodeURIComponent(preview.sourceId)}">Vehicle area</button>` : ""}
-              ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Restricted priority areas (${preview.instantHumanAreas.length})</button>` : ""}
+              ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Person priority areas (${preview.instantHumanAreas.length})</button>` : ""}
               <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
@@ -2427,7 +2427,7 @@ INDEX_HTML = r"""<!doctype html>
       }
       if (zoneStart && zoneCurrent) draw(zoneRectangle(zoneStart, zoneCurrent), true);
       if (zoneMode === 'instant' && !zoneAction && JSON.stringify(zoneAreas) === savedPriorityAreas) {
-        $("zoneStatus").textContent = zoneAreas.length === 1 ? '1 priority area saved.' : `${zoneAreas.length} priority areas saved.`;
+        $("zoneStatus").textContent = zoneAreas.length === 1 ? '1 person priority area saved.' : `${zoneAreas.length} person priority areas saved.`;
         $("zoneCancel").textContent = 'Close';
         return;
       }
@@ -2450,8 +2450,8 @@ INDEX_HTML = r"""<!doctype html>
       savedPriorityAreas = mode === 'instant' ? JSON.stringify(zoneAreas) : "";
       zoneAction = null; zoneHistory = [];
       zoneStart = zoneCurrent = null;
-      $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : mode === 'instant' ? 'Restricted priority areas' : 'Excluded areas'} — ${preview.label}`;
-      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Drag to draw up to four areas. Drag inside to move it, a square handle to reposition a corner, or a round handle to add a corner. From 23:00 to 05:00 South Africa time, the whole view is a priority area.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
+      $("zoneTitle").textContent = `${mode === 'vehicle' ? 'Vehicle detection area' : mode === 'instant' ? 'Person priority areas' : 'Excluded areas'} — ${preview.label}`;
+      $("zoneHelp").textContent = mode === 'vehicle' ? 'Drag inside the area to move it; drag a white handle to resize. Draw outside it to replace it, or clear all to use the whole view. Motion exclusions are separate.' : mode === 'instant' ? 'Drag to draw up to four areas. Drag inside to move it, a square handle to reposition a corner, or a round handle to add a corner. From 23:00 to 05:00 South Africa time, the whole view is a person priority area.' : 'Draw on an empty part of the image to add an area. Drag inside an area to move it, or drag a white handle to resize. Motion inside shaded areas is ignored.';
       $("zoneImage").src = `/preview/${encodeURIComponent(sourceId)}`;
       $("zoneDialog").showModal();
       drawZones();
