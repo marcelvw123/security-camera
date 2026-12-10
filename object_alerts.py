@@ -91,6 +91,8 @@ def _send(clip_path, camera, labels):
     events = (load_metadata(clip_path) or {}).get('alert_events', [])
     if events:
         event = events[0]
+        if event.get('scenario') == 'instant_human':
+            metadata['scenario'] = 'restricted_priority_area'
         if event.get('captured_at'):
             metadata['created_at'] = event['captured_at']
         if 'detection_frame_index' in event:

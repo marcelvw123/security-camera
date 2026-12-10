@@ -66,7 +66,7 @@ class NotificationScenarioTests(unittest.TestCase):
         self.assertTrue(crop_person_supported(bird,[full],720))
         self.assertTrue(crop_person_supported(person([100,100,125,150]),[],720))
 
-    def test_daytime_two_person_alert_requires_two_full_frame_people(self):
+    def test_partial_scene_records_without_restricted_area_alert(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         detector.take.return_value=(1,100,[('person',[5,5,20,50],.9),('person',[25,5,40,50],.8)],frame,
           {'moving_gate':[{'label':'person','qualified':True}], 'full_frame_ran':True,
@@ -78,7 +78,7 @@ class NotificationScenarioTests(unittest.TestCase):
             self.assertEqual(checks[0][3],[])
             recorder.stop()
 
-    def test_group_alert_uses_primary_scan(self):
+    def test_group_without_restricted_area_does_not_alert(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         people=[person([5,5,20,50]),person([25,5,40,50])]
         detector.take.return_value=(1,100,[('person',p['box'],p['confidence']) for p in people],frame,
@@ -88,14 +88,14 @@ class NotificationScenarioTests(unittest.TestCase):
             writer.return_value.path=Path(folder)/'object.mp4'
             recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0)
             checks=recorder.observe(frame,1,True,[(5,5,15,45)])
-            self.assertEqual([event['scenario'] for event in checks[0][3]], ['two_or_more_people'])
+            self.assertEqual(checks[0][3], [])
             recorder.stop()
 
     def test_missing_or_naive_time_does_not_trigger(self):
         self.assertIsNone(evaluate_person_scenario([person([0,0,10,20])],None))
         self.assertIsNone(evaluate_person_scenario([person([0,0,10,20])],datetime(2026,11,20,23)))
 
-    def test_scene_rules_use_people_even_when_moving_vehicle_triggered_scene(self):
+    def test_vehicle_motion_and_people_outside_restricted_area_do_not_alert(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         detector.take.return_value=(1,100,[('person',[5,5,20,50],.9),('person',[25,5,40,50],.8),('car',[45,10,90,50],.9)],frame,
           {'moving_gate':[{'label':'car','qualified':True}], 'full_frame_ran':True, 'captured_at':'2026-11-20T12:00:00+02:00',
@@ -104,8 +104,7 @@ class NotificationScenarioTests(unittest.TestCase):
             writer.return_value.path=Path(folder)/'object.mp4'
             recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0)
             checks=recorder.observe(frame,1,True,[(45,10,30,40)])
-            self.assertEqual(checks[0][3][0]['scenario'],'two_or_more_people')
-            self.assertEqual(checks[0][3][0]['person_count'],2)
+            self.assertEqual(checks[0][3], [])
             recorder.stop()
 
     def test_single_person_day_still_records_without_alert(self):
@@ -119,28 +118,29 @@ class NotificationScenarioTests(unittest.TestCase):
             factory.assert_called_once();self.assertEqual(checks[0][3],[])
             recorder.stop()
 
-    def test_scenario_changes_are_not_blocked_by_recording_cooldown(self):
+    def test_priority_area_alert_is_independent_of_recording_cooldown(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
-        crop={'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}], 'full_frame_ran':True,
-              'captured_at':'2026-11-20T22:00:00+02:00'}
-        second_crop={**crop,'full_frame_detections':[person([5,5,20,50]),person([25,5,40,50])]}
+        areas = [[0, 0, .25, .75]]
+        crop = {'full_frame_ran': True, 'captured_at': '2026-11-20T12:00:00+02:00',
+                'instant_areas': areas, 'instant_people_by_area': [[person([5,5,20,50])]]}
+        second_crop = {**crop, 'full_frame_detections': [person([5,5,20,50]), person([25,5,40,50])]}
         detector.take.side_effect=[(1,100,[('person',[5,5,20,50],.9)],frame,crop),
                                    (2,100,[('person',[5,5,20,50],.9),('person',[25,5,40,50],.8)],frame,second_crop)]
         with tempfile.TemporaryDirectory() as folder, patch('shutil.disk_usage',return_value=SimpleNamespace(free=1000)), patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path=Path(folder)/'object.mp4'
             recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0)
-            first=recorder.observe(frame,1,True,[(5,5,15,45)])
-            second=recorder.observe(frame,2,True,[(5,5,15,45)])
-            self.assertEqual(first[0][3][0]['scenario'],'one_person_overnight')
-            self.assertEqual(second[0][3][0]['scenario'],'two_or_more_people')
+            first=recorder.observe(frame,1,True,[(5,5,15,45)], instant_areas=areas)
+            second=recorder.observe(frame,2,True,[(5,5,15,45)], instant_areas=areas)
+            self.assertEqual(first[0][3], [])
+            self.assertEqual(second[0][3][0]['scenario'], 'instant_human')
             recorder.stop()
 
     def test_only_matching_scenario_queues_short_object_clip(self):
         frame=np.zeros((100,100,3),np.uint8)
         detection_frame=np.full((480,640,3), 200, np.uint8)
-        cases=[('day_single','2026-11-20T12:00:00+02:00',1,False),
+        cases=[('day_single_inside','2026-11-20T12:00:00+02:00',1,True),
                ('night_single','2026-11-20T22:00:00+02:00',1,True),
-               ('day_two','2026-11-20T12:00:00+02:00',2,True)]
+               ('day_two_outside','2026-11-20T12:00:00+02:00',2,False)]
         for name,time,count,should_send in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder, \
                  patch.dict('os.environ',{'WHATSAPP_OBJECT_ALERTS_ENABLED':'true'}), \
@@ -151,12 +151,17 @@ class NotificationScenarioTests(unittest.TestCase):
                 detections=[('person',[5,5,20,50],.9)]
                 if count==2:detections.append(('person',[25,5,40,50],.8))
                 detector=MagicMock()
-                detector.take.return_value=(1,100,detections,detection_frame,{'moving_gate':[{'label':'person','box':[5,5,20,50],'qualified':True,'person_track_moved':True}],
-                                              'full_frame_ran':True,'captured_at':time,
-                                              'full_frame_detections':[person(d[1]) for d in detections]})
+                from object_detection import priority_areas_for_sample
+                configured = [[0, 0, .25, .75]] if name == 'day_single_inside' else []
+                areas, _ = priority_areas_for_sample(configured, time)
+                full = [person(d[1]) for d in detections]
+                details = {'full_frame_ran': True, 'captured_at': time, 'full_frame_detections': full,
+                           'instant_areas': areas, 'instant_people_by_area': [full if should_send else []]}
                 recorder=ObjectClipRecorder(detector,'camera',folder,MagicMock(),MagicMock(),MagicMock(),0,
                                             alert_camera='Front camera')
-                recorder.observe(frame,1,True,[(5,5,15,45)])
+                for timestamp in (1, 2):
+                    detector.take.return_value = (timestamp, 100, detections, detection_frame, details)
+                    recorder.observe(frame, timestamp, True, [(5,5,15,45)], instant_areas=configured)
                 recorder.close()
                 snapshot = alert_frame_path(path)
                 if should_send:

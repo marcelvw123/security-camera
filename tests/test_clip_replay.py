@@ -199,7 +199,7 @@ class StageSelectionTests(unittest.TestCase):
             self.assertEqual(source.suffix,'.jpg')
             self.assertEqual(manager.snapshot()['stage'],'scenario')
 
-    def test_full_frame_scenario_counts_people_in_one_pass(self):
+    def test_full_frame_scene_detects_people_in_one_pass(self):
         from object_detection import process_scene_frame
         from types import SimpleNamespace
         model=MagicMock(); model.names={0:'person'}
@@ -208,7 +208,7 @@ class StageSelectionTests(unittest.TestCase):
         detections, details=process_scene_frame(model,np.zeros((64,64,3),dtype=np.uint8),'2026-11-20T14:00:00+02:00')
         model.predict.assert_called_once()
         self.assertEqual(len(detections),2)
-        self.assertEqual(details['scenarios'][0]['scenario'],'two_or_more_people')
+        self.assertTrue(details['full_frame_ran'])
         self.assertTrue(details['motion_skipped'])
 
     def test_image_scene_test_outputs_annotated_frame_without_motion_or_whatsapp(self):
@@ -216,7 +216,7 @@ class StageSelectionTests(unittest.TestCase):
             remote_shadow=None
             def __init__(self): self.result=None
             def submit_scene(self, camera, frame, timestamp, captured_at):
-                details={'captured_at':captured_at,'scenarios':[{'scenario':'one_person_overnight','reason':'1 person detected between 21:00 and 05:00'}]}
+                details={'captured_at':captured_at}
                 self.result=(timestamp,frame.shape[1],[('person',[2,2,20,40],.9)],frame,details);return True
             def take(self,camera): result,self.result=self.result,None;return result
             def has_pending(self,camera):return self.result is not None
@@ -234,5 +234,5 @@ class StageSelectionTests(unittest.TestCase):
             self.assertEqual(result['status'],'complete')
             self.assertEqual(result['motion_checks'],0)
             self.assertEqual(result['object_checks'],1)
-            self.assertEqual(result['events'][0]['scenarios'][0]['scenario'],'one_person_overnight')
+            self.assertEqual(result['events'][0]['scenarios'], [])
             self.assertTrue(any(f['kind']=='image' for f in result['files']))

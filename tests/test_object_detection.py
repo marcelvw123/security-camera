@@ -64,7 +64,7 @@ class ObjectClipTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_instant_area_alerts_on_first_motion_sample_and_rearms(self):
+    def test_priority_area_confirms_each_area_and_rearms(self):
         detector = MagicMock()
         frame = np.zeros((100, 100, 3), np.uint8)
         areas = [[.1, .1, .3, .3], [.6, .6, .3, .3]]
@@ -74,11 +74,12 @@ class ObjectClipTests(unittest.TestCase):
                                           MagicMock(), min_free_bytes=0, send_alerts=False)
             with patch('motion_preroll.AsyncPreRollWriter') as writer:
                 writer.return_value.path = Path(directory) / 'clip.mp4'
-                cases = [(1, [[person], []], [areas[0]]),
-                         (2, [[person], [person]], [areas[1]]),
-                         (3, [[person], [person]], []),
+                cases = [(1, [[person], []], []),
+                         (2, [[person], [person]], [areas[0]]),
+                         (3, [[person], [person]], [areas[1]]),
                          (5, [[], [person]], []),
-                         (6, [[person], [person]], [areas[0]])]
+                         (6, [[person], [person]], []),
+                         (7, [[person], [person]], [areas[0]])]
                 for t, people, expected in cases:
                     detector.take.return_value = (t, 100, [], frame, {
                         'instant_areas': areas, 'instant_people_by_area': people,
@@ -114,29 +115,34 @@ class ObjectClipTests(unittest.TestCase):
             self.assertEqual(saved.shape, frame.shape)
             self.assertGreater(int(saved[25, 20, 1]), 100)
 
-    def test_overnight_alert_saves_evidence_after_motion_ends(self):
+    def test_joggers_outside_priority_area_record_without_alert(self):
         from datetime import datetime, timezone
         from motion_clip_metadata import load_metadata
 
         detector = MagicMock()
         captured = np.zeros((100, 100, 3), np.uint8)
         current = np.full_like(captured, 255)
-        detector.take.return_value = (
-            1, 100, [detection('person', 10, w=20, h=40)], captured,
-            {
-                'moving_gate': [{'label': 'person', 'box': [10, 10, 30, 50], 'qualified': True, 'person_track_moved': True}],
-                'full_frame_ran': True,
-                'captured_at': datetime(2026, 11, 23, 22, 33, tzinfo=timezone.utc),
-            },
-        )
+        areas = [[.6, .6, .3, .3]]
+        people = [detection('person', x, w=15, h=40) for x in (10, 35)]
+        details = {
+            'instant_areas': areas,
+            'instant_people_by_area': [[]],
+            'full_frame_ran': True,
+            'captured_at': datetime(2026, 11, 23, 12, 33, tzinfo=timezone.utc),
+        }
+
         with tempfile.TemporaryDirectory() as directory:
             recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(), MagicMock(), MagicMock(), min_free_bytes=0)
             with patch('motion_preroll.AsyncPreRollWriter') as writer:
                 writer.return_value.path = Path(directory) / 'clip.mp4'
-                recorder.observe(current, 2, False)
+                writer.return_value.path = Path(directory) / 'clip.mp4'
+                for timestamp in (1, 2):
+                    detector.take.return_value = (timestamp, 100, people, captured, details)
+                    checks = recorder.observe(current, timestamp, True, [(10, 10, 50, 50)], instant_areas=areas)
+                    self.assertEqual(checks[0][3], [])
             metadata = load_metadata(recorder.writer.path)
-            self.assertEqual(metadata['alert_events'][0]['scenario'], 'one_person_overnight')
-            self.assertTrue((Path(directory) / 'detection_frames' / metadata['evidence'][0]).is_file())
+            self.assertFalse(metadata.get('alert_events'))
+            self.assertTrue(metadata['evidence'])
 
 
 if __name__ == '__main__':

@@ -37,15 +37,15 @@ def detect_motion_crop(model, frame, crop, classes=(0, 2, 3, 5, 7)):
 
 
 def people_in_area(detections, frame_shape, area):
-    """Look for people whose boxes substantially intersect the configured zone."""
+    """Use the bottom-center of each person box as its position on the ground."""
     height, width = frame_shape[:2]
     x, y, w, h = (area[0]*width, area[1]*height, area[2]*width, area[3]*height)
     people = []
     for person in detections:
+        if person['label'] != 'person':
+            continue
         x1, y1, x2, y2 = person['box']
-        overlap = max(0, min(x+w, x2)-max(x, x1)) * max(0, min(y+h, y2)-max(y, y1))
-        area_limit = min(w*h, (x2-x1)*(y2-y1))
-        if person['label'] == 'person' and area_limit > 0 and overlap >= .2 * area_limit:
+        if x1 < x2 and y1 < y2 and x <= (x1+x2)/2 < x+w and y <= y2 < y+h:
             people.append(person)
     return people
 

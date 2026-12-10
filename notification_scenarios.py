@@ -80,8 +80,8 @@ def motion_scenario_people(qualified, full_detections):
     return [item for item in qualified if item['label'] == 'person' and item.get('person_track_moved')][:1]
 
 
-def evaluate_person_scenario(detections, captured_at):
-    """Return a matching event; captured_at must include its time-zone offset."""
+def local_capture_time(captured_at):
+    """Normalize a capture timestamp with an explicit offset to the local time zone."""
     if isinstance(captured_at, str):
         try:
             captured_at = datetime.fromisoformat(captured_at)
@@ -89,7 +89,14 @@ def evaluate_person_scenario(detections, captured_at):
             return None
     if not isinstance(captured_at, datetime) or captured_at.tzinfo is None or captured_at.utcoffset() is None:
         return None
-    local_time = captured_at.astimezone(LOCAL_TIMEZONE)
+    return captured_at.astimezone(LOCAL_TIMEZONE)
+
+
+def evaluate_person_scenario(detections, captured_at):
+    """Return a matching event; captured_at must include its time-zone offset."""
+    local_time = local_capture_time(captured_at)
+    if local_time is None:
+        return None
     count = count_people(detections)
     if count >= 2:
         scenario, reason = 'two_or_more_people', f'{count} people detected'

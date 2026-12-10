@@ -32,7 +32,7 @@ class ActiveMotionGateTests(unittest.TestCase):
         frame = np.zeros((100, 100, 3), np.uint8)
         person = {'label': 'person', 'box': [10, 10, 20, 30], 'confidence': .8}
         car = {**person, 'label': 'car', 'box': [70, 70, 90, 90]}
-        areas = [[0, 0, .5, .5], [.1, .1, .2, .2], [.6, .6, .4, .4]]
+        areas = [[0, 0, .5, .5], [.1, .1, .2, .3], [0, 0, .5, .25]]
         for mode, regions in [('scene', []), ('motion', [(10, 10, 20, 20)])]:
             with self.subTest(mode=mode, regions=regions):
                 with patch('object_detection.predict_full_frame', return_value=[person, car]) as scan:
@@ -42,9 +42,30 @@ class ActiveMotionGateTests(unittest.TestCase):
                 scan.assert_called_once()
                 self.assertEqual(details['instant_people_by_area'], [[person], [person], []])
                 self.assertEqual(sum(label == 'person' for label, _, _ in detections), 1)
-                if mode == 'scene':
-                    self.assertEqual(details['scenarios'][0]['person_count'], 1)
-                    self.assertEqual(details['scenarios'][0]['scenario'], 'instant_human')
+
+    def test_full_scene_priority_starts_at_21_and_ends_at_05(self):
+        from object_detection import PriorityAreaGate, process_detector_sample
+
+        frame = np.zeros((100, 100, 3), np.uint8)
+        person = {'label': 'person', 'box': [75, 55, 95, 100], 'confidence': .9}
+        for areas in ([], [[0, 0, .5, .5]]):
+            with self.subTest(areas=areas), patch('object_detection.predict_full_frame', return_value=[person]):
+                gate = PriorityAreaGate()
+                for timestamp, captured_at, alert in (
+                    (1, '2026-11-20T18:59:59+00:00', False),
+                    (2, '2026-11-20T19:00:00+00:00', False),
+                    (3, '2026-11-20T19:00:01+00:00', True),
+                    (4, '2026-11-20T19:00:02+00:00', False),
+                    (5, '2026-11-21T03:00:00+00:00', False),
+                    (6, '2026-11-21T03:00:01+00:00', False),
+                ):
+                    _, details = process_detector_sample(
+                        MagicMock(), frame, 'motion', [(75, 55, 20, 45)], captured_at, areas)
+                    events = gate.update(areas, timestamp, details)
+                    self.assertEqual(bool(events), alert)
+                    if alert:
+                        self.assertEqual(events[0]['triggered_priority_areas'], [[0, 0, 1, 1]])
+                        self.assertIn('overnight', events[0]['reason'])
 
     def test_static_full_frame_label_cannot_start_clip_or_alert(self):
         detector=MagicMock();detector.take.return_value=(1,100,[('bus',[10,10,50,50],.8)],None,
@@ -54,7 +75,7 @@ class ActiveMotionGateTests(unittest.TestCase):
             checks=recorder.observe(np.zeros((100,100,3),np.uint8),1,True,[(10,10,20,20)])
             factory.assert_not_called();self.assertEqual(checks[0][3],[])
 
-    def test_moving_person_triggers_but_stationary_bus_is_only_context(self):
+    def test_person_and_bus_can_start_recording_without_restricted_area(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
         detector.take.return_value=(1,100,[('person',[10,10,30,70],.9),('bus',[50,10,90,80],.8)],frame,
             {'moving_gate':[{'label':'person','box':[10,10,30,70],'qualified':True,'person_track_moved':True},{'label':'bus','qualified':False}],
@@ -64,7 +85,7 @@ class ActiveMotionGateTests(unittest.TestCase):
             recorder=ObjectClipRecorder(detector,'camera',directory,factory,MagicMock(),MagicMock(),0)
             checks=recorder.observe(frame,1,True,[(10,10,20,60)])
             factory.assert_called_once()
-            self.assertEqual([e['label'] for e in checks[0][3]],['person'])
+            self.assertEqual(checks[0][3], [])
             recorder.stop()
 
     def test_no_object_inference_without_motion(self):

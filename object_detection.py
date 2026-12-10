@@ -256,6 +256,14 @@ def predict_full_frame(model, frame):
             for box, conf, cls in zip(scene.boxes.xyxy, scene.boxes.conf, scene.boxes.cls)]
 
 
+def priority_areas_for_sample(configured_areas, captured_at):
+    from notification_scenarios import local_capture_time
+    local_time = local_capture_time(captured_at)
+    if local_time is not None and (local_time.hour >= 21 or local_time.hour < 5):
+        return [[0, 0, 1, 1]], True
+    return configured_areas or [], False
+
+
 def process_detector_sample(model, frame, mode, regions, captured_at, instant_areas, excluded_areas=()):
     if mode == 'scene':
         detections, crop_result = process_scene_frame(model, frame, captured_at)
@@ -263,27 +271,24 @@ def process_detector_sample(model, frame, mode, regions, captured_at, instant_ar
         detections, crop_result = process_motion_frame(model, frame, regions, excluded_areas)
     else:
         return [], {}
-    if instant_areas:
+    areas, overnight = priority_areas_for_sample(instant_areas, captured_at)
+    if areas:
         from motion_crop import people_in_area
-        people_by_area = [people_in_area(crop_result['full_frame_detections'], frame.shape, area) for area in instant_areas]
-        crop_result.update(instant_areas=instant_areas, instant_people_by_area=people_by_area)
-        if mode == 'scene':
-            occupied = [area for area, people in zip(instant_areas, people_by_area) if people]
-            if occupied:
-                crop_result['scenarios'] = [instant_human_event(
-                    instant_areas, occupied, [p for group in people_by_area for p in group], captured_at)]
+        full = crop_result['full_frame_detections']
+        if overnight:
+            people_by_area = [[person for person in full if person['label'] == 'person']]
+        else:
+            people_by_area = [people_in_area(full, frame.shape, area) for area in areas]
+        crop_result.update(instant_areas=areas, instant_people_by_area=people_by_area)
     crop_result['captured_at'] = captured_at
     return detections, crop_result
 
 
 def process_scene_frame(model, frame, captured_at):
-    """Start at full-frame object detection; evaluate the normal final scenario rules."""
-    from notification_scenarios import evaluate_person_scenario
+    """Start a replay at full-frame object detection."""
     full = predict_full_frame(model, frame)
     details = {'full_frame_detections': full, 'combined': full, 'full_frame_ran': True,
                'motion_skipped': True, 'captured_at': captured_at}
-    event = evaluate_person_scenario(full, captured_at)
-    details['scenarios'] = [event] if event else []
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
 
@@ -475,8 +480,70 @@ class LocalVehicleVerifier(RemoteVehicleShadow):
 def instant_human_event(areas, occupied, people, captured_at):
     from notification_scenarios import count_people
     return {'scenario':'instant_human', 'label':'person', 'person_count':count_people(people),
-            'reason':'Person in priority area', 'captured_at':captured_at,
+            'reason':'Person in restricted priority area', 'captured_at':captured_at,
             'instant_human_areas':areas, 'triggered_priority_areas':occupied}
+
+
+class PriorityAreaGate:
+    """Confirm a person across two samples and rearm each area after it clears."""
+    def __init__(self):
+        self.previous = {}
+        self.occupied = {}
+        self.overnight = None
+
+    def configure(self, areas):
+        configured = {tuple(area) for area in areas}
+        self.previous = {key: sample for key, sample in self.previous.items() if key in configured}
+        self.occupied = {key: seen for key, seen in self.occupied.items() if key in configured}
+
+    def update(self, configured_areas, timestamp, details):
+        captured_at = details.get('captured_at')
+        areas, overnight = priority_areas_for_sample(configured_areas, captured_at)
+        if details.get('instant_areas', []) != areas:
+            return []
+        if overnight != self.overnight:
+            self.previous.clear()
+            self.occupied.clear()
+            self.overnight = overnight
+        self.configure(areas)
+        if not areas:
+            return []
+
+        triggered, confirmed = [], []
+        for area, people in zip(areas, details['instant_people_by_area']):
+            key = tuple(area)
+            previous_time, previous_people = self.previous.get(key, (float('-inf'), []))
+            if timestamp <= previous_time:
+                continue
+            self.previous[key] = timestamp, people
+            if key in self.occupied:
+                if people:
+                    self.occupied[key] = timestamp
+                elif timestamp - self.occupied[key] >= 2:
+                    del self.occupied[key]
+                continue
+            if timestamp - previous_time > 8:
+                continue
+            matches = [
+                person for person in people
+                if any(self.nearby(person['box'], other['box']) for other in previous_people)
+            ]
+            if matches:
+                self.occupied[key] = timestamp
+                triggered.append(area)
+                confirmed.extend(matches)
+        if triggered:
+            event = instant_human_event(areas, triggered, confirmed, captured_at)
+            if overnight:
+                event['reason'] = 'Person confirmed in the full scene overnight'
+            return [event]
+        return []
+
+    @staticmethod
+    def nearby(box, previous):
+        x1, _, x2, y2 = box
+        old_x1, _, old_x2, old_y2 = previous
+        return math.hypot((x1+x2-old_x1-old_x2)/2, y2-old_y2) <= max(x2-x1, old_x2-old_x1)
 
 
 class ObjectClipRecorder:
@@ -497,8 +564,7 @@ class ObjectClipRecorder:
         self.weak_motion_vehicle = WeakMotionVehicle()
         self.last_idle_submit = None
         self.last_motion_event = {}
-        self.last_scenario_alert = {}
-        self.last_instant_person = {}
+        self.priority_area_gate = PriorityAreaGate()
         self.vehicle_gate = VehicleDetectionGate()
         self.road_crop_revision = detector.vehicle_crop_revision(camera)
         self.writer = None
@@ -509,8 +575,7 @@ class ObjectClipRecorder:
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
-        configured = {tuple(area) for area in instant_areas or []}
-        self.last_instant_person = {area: last for area, last in self.last_instant_person.items() if area in configured}
+        areas = instant_areas or []
         exclusion_options = {'excluded_areas': excluded_areas} if excluded_areas else {}
         if motion_boxes and instant_areas and submit_instant:
             self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
@@ -530,21 +595,8 @@ class ObjectClipRecorder:
             crop_result = result[4] if len(result) > 4 else None
             labels = [d[0] for d in detections]
             boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
-            decisions, events = [], []
-            if instant_areas and (crop_result or {}).get('instant_areas') == instant_areas:
-                new_areas, new_people = [], []
-                for area, people in zip(instant_areas, crop_result['instant_people_by_area']):
-                    key = tuple(area)
-                    last = self.last_instant_person.get(key)
-                    if people:
-                        if last is None:
-                            new_areas.append(area)
-                            new_people.extend(people)
-                        self.last_instant_person[key] = timestamp
-                    elif last is not None and timestamp - last >= 2:
-                        del self.last_instant_person[key]
-                if new_areas:
-                    events.append(instant_human_event(instant_areas, new_areas, new_people, crop_result['captured_at']))
+            decisions = []
+            events = self.priority_area_gate.update(areas, timestamp, crop_result or {})
             full = (crop_result or {}).get('full_frame_detections', boxes) if (crop_result or {}).get('full_frame_ran') else []
             for item in full:
                 label = item.get('label')
@@ -557,19 +609,8 @@ class ObjectClipRecorder:
                     continue
                 self.last_motion_event[category] = timestamp
                 found.append(category)
-            # Scene rules are evaluated independently of the recording cooldown.
-            if full:
-                from notification_scenarios import evaluate_person_scenario
-                event = evaluate_person_scenario(full, crop_result.get('captured_at'))
-                if event and not events:
-                    previous = self.last_scenario_alert.get(event['scenario'])
-                    if previous is None or timestamp - previous >= 20:
-                        self.last_scenario_alert[event['scenario']] = timestamp
-                        events.append(event)
-                    else:
-                        decisions.append('person scenario in cooldown')
-                elif not event:
-                    decisions.append('no person notification scenario matched')
+            if full and not events:
+                decisions.append('no confirmed restricted priority area alert')
             if crop_result and not boxes:
                 decisions.append('no objects detected')
             evidence = self.save_evidence(captured, boxes) if events or (labels and (motion_active or self.writer)) else None

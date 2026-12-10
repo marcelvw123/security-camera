@@ -161,7 +161,8 @@ class ClipReplay:
 
     def _run_scene(self, path, recorded_at, detector, source_id, progress, checks, instant_areas=None):
         import cv2
-        last_events = {}
+        from object_detection import PriorityAreaGate
+        gate = PriorityAreaGate()
         image_dir = path.parent / 'object' / 'detection_frames'
         frame_number = 0
         images_saved = 0
@@ -175,16 +176,11 @@ class ClipReplay:
             timestamp, _width, detections, frame, details = result
             if details.get('error'):
                 raise RuntimeError('Object inference failed')
-            scenarios = []
-            for event in details.get('scenarios', []):
-                previous = last_events.get(event['scenario'])
-                if previous is None or timestamp - previous >= 20:
-                    last_events[event['scenario']] = timestamp
-                    scenarios.append(event)
+            scenarios = gate.update(instant_areas or [], timestamp, details)
             labels = [item[0] for item in detections]
             decisions = []
             if not scenarios:
-                decisions.append('no person notification scenario matched')
+                decisions.append('no confirmed restricted priority area alert')
             checks([(timestamp, labels, None, scenarios, decisions, 'full', [], details)])
             if (frame is not None and (detections or path.suffix.lower() in ('.jpg','.jpeg','.png'))
                     and images_saved < 100 and (last_image_at is None or timestamp - last_image_at >= 2 or scenarios)):

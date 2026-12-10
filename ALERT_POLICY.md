@@ -1,6 +1,8 @@
 # Motion-first object detection
 
-On a running camera with its preview enabled, choose **Priority areas** to draw up to four rectangles. Priority areas use the same motion crop, moving-object gate, and person checks as the regular alert rules. One or more qualifying people in an area can trigger a priority alert at any hour. Each area has a 20-second alert cooldown. Clear all areas to disable priority alerts.
+On a running camera with its preview enabled, choose **Restricted priority areas** to draw up to four rectangles. Draw them inside the property and leave public roads and sidewalks outside. Existing Priority Areas are used as restricted areas.
+
+Person alerts require two successive detections of a nearby person inside the same area within eight seconds. The bottom-center of the detection box determines where the person is standing. From 21:00 inclusive to 05:00 exclusive South Africa time, the full camera view is the priority area, even on cameras with no daytime areas configured. Detection and motion exclusions still apply.
 
 ## Replay reviewed object labels
 
@@ -10,9 +12,7 @@ Label a still image or play a clip and choose **Label this frame**. Save the obj
 
 Camera motion triggers one full-frame YOLO11n scan. A detected person or vehicle can start an object clip even when motion occurred elsewhere in the frame. For example, a parked car may appear in an object clip when a tree moves.
 
-A person overlapping a Priority Area can trigger an alert on the first scan at any hour. Outside Priority Areas, a single person qualifies from 21:00 inclusive until 05:00 exclusive in Africa/Johannesburg. Two distinct people qualify at any time. The detector suppresses overlapping duplicate boxes when counting people. Vehicle-only detections can start a recording. WhatsApp delivery requires a person alert and follows the existing upload workflow.
-
-Ordinary person scenarios have a 20-second cooldown per camera and scenario. Priority Areas rearm after a clear sample at least two seconds after their last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
+People and vehicles can start recordings anywhere the detector runs. WhatsApp person alerts follow the existing clip upload workflow. Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
 
 ## Shared replay scenarios
 
