@@ -7,31 +7,10 @@ import webapp
 
 
 class MotionWebTests(unittest.TestCase):
-    def test_vehicle_area_is_saved_per_camera_and_applied_to_worker(self):
-        worker = webapp.WorkerState('camera:1', 'Camera 1', MagicMock(), MagicMock(), 'camera', vehicle_area=[0,0,1,1])
-        handler = MagicMock()
-        handler.read_json.return_value = {'source_id': 'camera:1', 'vehicle_area': [.1,.2,.3,.4]}
-        with tempfile.TemporaryDirectory() as directory, patch.object(webapp, 'VEHICLE_AREAS_FILE', Path(directory)/'areas.json'), \
-             patch.object(webapp, 'APP_STATE') as state, patch.object(webapp, 'OBJECT_DETECTOR', None):
-            state.get_worker.return_value = worker
-            webapp.SecurityCameraWebHandler.handle_stream_vehicle_area(handler)
-            self.assertEqual(webapp.load_vehicle_areas()['camera:1'], [.1,.2,.3,.4])
-            self.assertEqual(worker.current_vehicle_area(), [.1,.2,.3,.4])
-            handler.read_json.return_value['vehicle_area'] = [.9, 0, .3, .2]
-            webapp.SecurityCameraWebHandler.handle_stream_vehicle_area(handler)
-            self.assertEqual(handler.send_json.call_args.args[1], HTTPStatus.BAD_REQUEST)
-            self.assertEqual(worker.current_vehicle_area(), [.1,.2,.3,.4])
-
-    def test_new_worker_loads_vehicle_area(self):
-        handler = MagicMock()
-        handler.read_json.return_value = {'stream': {'stream_id': 'camera:1'}}
-        with tempfile.TemporaryDirectory() as directory, patch.object(webapp, 'VEHICLE_AREAS_FILE', Path(directory)/'areas.json'):
-            webapp.save_vehicle_area('camera:1', [.1,.2,.3,.4])
-            with patch.object(webapp, 'APP_STATE', webapp.WebAppState()), \
-                 patch.object(webapp, 'CAMERA_REGISTRY', webapp.CameraRegistry(Path(directory)/'registry.json')), \
-                 patch.object(webapp.threading, 'Thread') as thread, patch.object(webapp, 'OBJECT_DETECTOR', None):
-                webapp.SecurityCameraWebHandler.handle_stream_start(handler)
-            self.assertEqual(thread.call_args.kwargs['args'][0].current_vehicle_area(), [.1,.2,.3,.4])
+    def test_removed_vehicle_area_route_returns_not_found(self):
+        handler = MagicMock(path='/api/stream/vehicle-area')
+        webapp.SecurityCameraWebHandler.do_POST(handler)
+        handler.send_error.assert_called_once_with(HTTPStatus.NOT_FOUND)
 
     def test_media_list_displays_detection_summary_and_unknown_for_old_clips(self):
         from motion_clip_metadata import start_metadata, update_metadata, finish_metadata

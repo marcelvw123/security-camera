@@ -19,7 +19,6 @@ class ClipReplayTests(unittest.TestCase):
             worker.current_exclusions.return_value = [[0,0,.2,.2]]
             worker.current_instant_human_areas.return_value = [[.3,.2,.2,.2], [.7,.4,.2,.2]]
             detector = MagicMock()
-            detector.remote_shadow = None
             path, recorded_at = manager.reserve(worker, '2026-11-20T22:15:00', '.mp4')
             self.assertEqual(recorded_at.utcoffset().total_seconds(), 7200)
             path.write_bytes(b'video')
@@ -37,7 +36,7 @@ class ClipReplayTests(unittest.TestCase):
     def test_records_unsuccessful_object_checks_for_diagnosis(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = ClipReplay(directory)
-            worker = MagicMock(label='Front'); detector = MagicMock(); detector.remote_shadow = None
+            worker = MagicMock(label='Front'); detector = MagicMock()
             path, recorded_at = manager.reserve(worker, '2026-11-20T22:15', '.mp4')
             path.write_bytes(b'video')
             def replay(*args, **kwargs):
@@ -55,7 +54,7 @@ class ClipReplayTests(unittest.TestCase):
             worker = MagicMock(label='Front')
             path, recorded_at = manager.reserve(worker, '2026-11-20T22:15', '.mp4')
             path.write_bytes(b'video')
-            detector = MagicMock(); detector.remote_shadow = None
+            detector = MagicMock()
             with patch('clip_replay.run_detection'):
                 manager.start(path, recorded_at, worker, detector, 'difference')
                 manager.thread.join(timeout=2)
@@ -147,7 +146,7 @@ class ClipTestUploadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             manager = ClipReplay(directory)
             worker = MagicMock(label='Front', sensitivity=3, motion_algorithm='difference')
-            detector = MagicMock(); detector.health.return_value = 'ready'; detector.remote_shadow = None
+            detector = MagicMock(); detector.health.return_value = 'ready'
             handler = MagicMock(); handler.headers={'Content-Length':'5'}; handler.rfile=io.BytesIO(b'video')
             with patch.object(webapp,'CLIP_REPLAY',manager), patch.object(webapp,'OBJECT_DETECTOR',detector), \
                  patch.object(webapp.APP_STATE,'get_worker',return_value=worker), \
@@ -165,7 +164,7 @@ class ClipTestUploadTests(unittest.TestCase):
         import webapp
         with tempfile.TemporaryDirectory() as directory:
             manager=ClipReplay(directory)
-            detector=MagicMock();detector.health.return_value='ready';detector.remote_shadow=None
+            detector=MagicMock();detector.health.return_value='ready'
             handler=MagicMock();handler.headers={'Content-Length':'5'};handler.rfile=io.BytesIO(b'video')
             with patch.object(webapp,'CLIP_REPLAY',manager), patch.object(webapp,'OBJECT_DETECTOR',detector), \
                  patch.object(webapp.APP_STATE,'get_worker') as get_worker, \
@@ -177,7 +176,6 @@ class ClipTestUploadTests(unittest.TestCase):
                 self.assertEqual(worker.sensitivity,5)
                 self.assertEqual(worker.motion_algorithm,'difference')
                 self.assertEqual(worker.current_exclusions(),[])
-                self.assertEqual(worker.current_vehicle_area(),[0,0,1,1])
                 self.assertEqual(handler.send_json.call_args.args[1],202)
 
     def test_rejects_large_or_unknown_file_without_starting_job(self):
@@ -213,7 +211,6 @@ class StageSelectionTests(unittest.TestCase):
 
     def test_image_scene_test_outputs_annotated_frame_without_motion_or_whatsapp(self):
         class Detector:
-            remote_shadow=None
             def __init__(self): self.result=None
             def submit_scene(self, camera, frame, timestamp, captured_at):
                 details={'captured_at':captured_at}

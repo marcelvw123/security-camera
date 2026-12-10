@@ -27,7 +27,6 @@ class MotionRecordIntervalTests(unittest.TestCase):
             with patch.object(webapp, 'APP_STATE', state), patch.object(webapp, 'CAMERA_REGISTRY', registry), \
                  patch.object(webapp, 'MOTION_INTERVALS_FILE', root/'intervals.json'), \
                  patch.object(webapp.threading, 'Thread'), patch.object(webapp, 'OBJECT_DETECTOR', None), \
-                 patch.object(webapp, 'load_vehicle_areas', return_value={}), \
                  patch.object(webapp, 'load_exclusion_map', return_value={}):
                 first = webapp.start_camera(stream)
                 self.assertEqual(first.motion_record_interval_seconds,120)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from object_detection import ObjectGate, ObjectClipRecorder, VehicleDetectionGate, RemoteVehicleShadow, LocalVehicleVerifier
+from object_detection import ObjectGate, ObjectClipRecorder, VehicleDetectionGate
 
 
 def detection(label, x, y=10, w=80, h=80):
@@ -13,28 +13,6 @@ def detection(label, x, y=10, w=80, h=80):
 
 
 class ObjectGateTests(unittest.TestCase):
-    def test_local_verifier_uses_custom_camera_and_invalidates_old_results(self):
-        import threading
-        from collections import OrderedDict
-        verifier = LocalVehicleVerifier.__new__(LocalVehicleVerifier)
-        verifier.condition = threading.Condition()
-        verifier.crops, verifier.results, verifier.generations = {}, {'new-camera': ('old', [])}, {}
-        verifier.pending, verifier.last_submitted = OrderedDict({'new-camera': 'old'}), {'new-camera': 1}
-        self.assertEqual(verifier.default_crop('new-camera'), [0, 0, 1, 1])
-        self.assertEqual(verifier.default_crop('probe:/Streaming/Channels/{channel}:801'), [0, .0868, .4375, .3125])
-        verifier.set_crop('new-camera', [.1, .2, .3, .4])
-        self.assertEqual(verifier.crops['new-camera'], [.1, .2, .3, .4])
-        self.assertNotIn('new-camera', verifier.results)
-        self.assertNotIn('new-camera', verifier.pending)
-        self.assertEqual(verifier.crop_revision('new-camera'), 1)
-        self.assertEqual(verifier.verifier_camera('new-camera'), 'new-camera')
-
-    def test_discovered_camera_uses_its_channel_verifier(self):
-        convert = RemoteVehicleShadow.verifier_camera
-        self.assertEqual(convert('probe:/Streaming/Channels/{channel}:801'), 'manual:801')
-        self.assertEqual(convert('manual:701'), 'manual:701')
-        self.assertIsNone(convert('probe:/other:801'))
-
     def test_vehicle_detection_starts_immediately_and_rearms_after_quiet(self):
         gate = VehicleDetectionGate()
         self.assertTrue(gate.update(1, ['car']))
@@ -96,7 +74,6 @@ class ObjectClipTests(unittest.TestCase):
         detector = MagicMock()
         frame = np.zeros((100,100,3), np.uint8)
         detector.take.return_value = (1,100,[detection('car',10,w=30,h=30)],frame)
-        detector.take_remote.return_value = None
         with tempfile.TemporaryDirectory() as directory:
             recorder=ObjectClipRecorder(detector,'camera',directory,MagicMock(),MagicMock(),MagicMock(),min_free_bytes=0)
             with patch.object(recorder,'save_evidence') as save:

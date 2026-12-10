@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from object_detection import LocalVehicleVerifier
 from security_camera_core import run_detection
 
 
@@ -116,10 +115,7 @@ class ClipReplay:
             self._persist()
         source_id = 'replay:' + self.job['id']
         exclusions = worker.current_exclusions()
-        vehicle_area = worker.current_vehicle_area()
         instant_areas = worker.current_instant_human_areas()
-        if isinstance(detector.remote_shadow, LocalVehicleVerifier):
-            detector.remote_shadow.set_crop(source_id, vehicle_area)
         def progress(position, duration):
             with self.lock:
                 self.job['position'], self.job['duration'] = round(position, 1), duration

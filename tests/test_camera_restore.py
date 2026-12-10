@@ -21,7 +21,7 @@ class CameraRestoreTests(unittest.TestCase):
                        'settings': {'password': 'not-for-logs'}, 'sensitivity': 3}
             with patch.object(webapp, 'CAMERA_REGISTRY', registry), patch.object(webapp, 'APP_STATE', state), \
                  patch.object(webapp.threading, 'Thread', FakeThread), patch.object(webapp, 'OBJECT_DETECTOR', None), \
-                 patch.object(webapp, 'load_exclusion_map', return_value={}), patch.object(webapp, 'load_vehicle_areas', return_value={}):
+                 patch.object(webapp, 'load_exclusion_map', return_value={}):
                 worker = webapp.start_camera(payload)
                 self.assertTrue(threads[0].started)
                 self.assertEqual(registry.read()['701']['sensitivity'], 3)

@@ -98,8 +98,6 @@ class SharedObjectDetector:
         self.processing_sample = None
         self.last_processed = None
         self.status = 'starting'
-        # Inference runs locally in the shared detector.
-        self.remote_shadow = None
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
@@ -159,8 +157,6 @@ class SharedObjectDetector:
             return next((sample[0] for sample in self.pending.values() if sample[7] == frame_id), None)
 
     def remove(self, camera):
-        if self.remote_shadow:
-            self.remote_shadow.remove(camera)
         with self.condition:
             self.pending.pop(camera, None)
             self.results.pop(camera, None)
@@ -169,17 +165,10 @@ class SharedObjectDetector:
                 self.last_processed = None
             self.generations[camera] = self.generations.get(camera, 0) + 1
 
-    def take_remote(self, camera):
-        return self.remote_shadow.take(camera) if self.remote_shadow else None
-
-    def vehicle_crop_revision(self, camera):
-        verifier = self.remote_shadow
-        return verifier.crop_revision(camera) if isinstance(verifier, LocalVehicleVerifier) else None
-
     def is_processing(self, camera):
         with self.condition:
             processing = self.processing_camera == camera
-        return processing or bool(self.remote_shadow and self.remote_shadow.is_processing(camera))
+        return processing
 
     def has_pending(self, camera):
         with self.condition:
@@ -311,171 +300,6 @@ def process_motion_frame(model, frame, regions, excluded_areas=()):
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
 
-class RemoteVehicleShadow:
-    """Send only the latest sampled frame per camera through a local SSH tunnel."""
-    def __init__(self, token_file):
-        self.token_file = Path(token_file)
-        self.condition = threading.Condition()
-        self.pending = OrderedDict()
-        self.last_submitted = {}
-        self.last_error = 0
-        self.results = {}
-        self.generations = {}
-        self.processing_camera = None
-        threading.Thread(target=self._run, daemon=True, name='remote-vehicle-shadow').start()
-
-    @staticmethod
-    def verifier_camera(camera):
-        if camera in ('manual:701', 'manual:801'):
-            return camera
-        if camera.startswith('probe:/Streaming/Channels/{channel}:'):
-            channel = camera.rsplit(':', 1)[-1]
-            if channel in ('701', '801'):
-                return 'manual:' + channel
-        return None
-
-    def submit(self, camera, frame, timestamp):
-        if self.verifier_camera(camera) is None:
-            return
-        with self.condition:
-            if timestamp - self.last_submitted.get(camera, -float('inf')) < 1:
-                return
-            self.last_submitted[camera] = timestamp
-            self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0))
-            self.condition.notify()
-
-    def remove(self, camera):
-        with self.condition:
-            self.pending.pop(camera, None)
-            self.last_submitted.pop(camera, None)
-            self.results.pop(camera, None)
-            self.generations[camera] = self.generations.get(camera, 0) + 1
-
-    def take(self, camera):
-        with self.condition:
-            return self.results.pop(camera, None)
-
-    def is_processing(self, camera):
-        with self.condition:
-            return self.processing_camera == camera
-
-    def _run(self):
-        import cv2
-        import json
-        from urllib.parse import urlencode
-        from urllib.request import Request, urlopen
-        while True:
-            with self.condition:
-                self.condition.wait_for(lambda: bool(self.pending))
-                camera, (frame, timestamp, generation) = self.pending.popitem(last=False)
-                self.processing_camera = camera
-            try:
-                ok, image = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                if not ok:
-                    raise ValueError('JPEG encoding failed')
-                token = self.token_file.read_text().strip()
-                verifier_camera = self.verifier_camera(camera)
-                url = 'http://127.0.0.1:18766/verify?' + urlencode({'camera': verifier_camera})
-                req = Request(url, data=image.tobytes(), headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'image/jpeg'})
-                with urlopen(req, timeout=5) as response:
-                    data = json.load(response)
-                if data.get('camera') != verifier_camera or not isinstance(data.get('detections'), list):
-                    raise ValueError('invalid verifier response')
-                with self.condition:
-                    if generation == self.generations.get(camera, 0):
-                        self.results[camera] = (timestamp, data['detections'], frame if data['detections'] else None)
-                if data.get('detections'):
-                    logging.info('REMOTE_VEHICLE_SHADOW camera=%s detections=%s', camera, data['detections'])
-            except Exception as exc:
-                now = time.monotonic()
-                if now - self.last_error >= 60:
-                    logging.warning('Remote vehicle verifier unavailable: %s', type(exc).__name__)
-                    self.last_error = now
-            finally:
-                with self.condition:
-                    self.processing_camera = None
-
-
-class LocalVehicleVerifier(RemoteVehicleShadow):
-    """Analyze one latest road frame at a time on the Pi, without a network service."""
-    CROPS = {'manual:701': (.46875, .13889, .390625, .33333),
-             'manual:801': (0, .0868, .4375, .3125)}
-
-    @classmethod
-    def default_crop(cls, camera):
-        canonical = RemoteVehicleShadow.verifier_camera(camera)
-        return list(cls.CROPS.get(canonical, (0, 0, 1, 1)))
-
-    @staticmethod
-    def verifier_camera(camera):
-        return camera if camera else None
-
-    def __init__(self, model_path):
-        self.model_path = Path(model_path)
-        self.condition = threading.Condition()
-        self.pending, self.last_submitted, self.results, self.generations = OrderedDict(), {}, {}, {}
-        self.processing_camera = None
-        self.crops = {}
-        self.last_error = 0
-        self.status = 'starting'
-        threading.Thread(target=self._run, daemon=True, name='local-vehicle-verifier').start()
-
-    def set_crop(self, camera, crop):
-        from motion_difference import FrameDifferenceMotion
-        FrameDifferenceMotion.validate_exclusions([crop])
-        with self.condition:
-            self.crops[camera] = list(crop)
-            self.pending.pop(camera, None)
-            self.results.pop(camera, None)
-            self.last_submitted.pop(camera, None)
-            self.generations[camera] = self.generations.get(camera, 0) + 1
-
-    def crop_revision(self, camera):
-        with self.condition:
-            return self.generations.get(camera, 0)
-
-    def current_crop(self, camera):
-        with self.condition:
-            return list(self.crops.get(camera, self.default_crop(camera)))
-
-    def _run(self):
-        try:
-            import torch
-            from ultralytics import YOLO
-            torch.set_num_threads(2)
-            if not self.model_path.is_file():
-                raise FileNotFoundError('Local vehicle model not found')
-            model = YOLO(str(self.model_path))
-            self.status = 'ready'
-            logging.info('Local vehicle verifier ready')
-            while True:
-                with self.condition:
-                    self.condition.wait_for(lambda: bool(self.pending))
-                    camera, (frame, timestamp, generation) = self.pending.popitem(last=False)
-                    self.processing_camera = camera
-                    x, y, w, h = self.crops.get(camera, self.default_crop(camera))
-                height, width = frame.shape[:2]
-                x1, y1 = int(x*width), int(y*height)
-                x2, y2 = max(x1+1, min(width, math.ceil((x+w)*width))), max(y1+1, min(height, math.ceil((y+h)*height)))
-                prediction = model.predict(frame[y1:y2, x1:x2], classes=[2, 3, 5, 7], conf=.1,
-                                           imgsz=416, device='cpu', verbose=False)[0]
-                detections = [{'label': model.names[int(cls)], 'confidence': round(float(conf), 3),
-                               'box': [round(float(box[0])+x1, 1), round(float(box[1])+y1, 1),
-                                       round(float(box[2])+x1, 1), round(float(box[3])+y1, 1)]}
-                              for box, conf, cls in zip(prediction.boxes.xyxy, prediction.boxes.conf, prediction.boxes.cls)]
-                with self.condition:
-                    self.processing_camera = None
-                    if generation == self.generations.get(camera, 0):
-                        self.results[camera] = (timestamp, detections, frame if detections else None)
-                if detections:
-                    logging.info('LOCAL_VEHICLE camera=%s detections=%s', camera, detections)
-        except Exception:
-            self.status = 'error'
-            with self.condition:
-                self.processing_camera = None
-            logging.exception('Local vehicle verifier stopped')
-
-
 def instant_human_event(areas, occupied, people, captured_at):
     from notification_scenarios import count_people
     return {'scenario':'instant_human', 'label':'person', 'person_count':count_people(people),
@@ -565,7 +389,6 @@ class ObjectClipRecorder:
         self.last_motion_event = {}
         self.priority_area_gate = PriorityAreaGate()
         self.vehicle_gate = VehicleDetectionGate()
-        self.road_crop_revision = detector.vehicle_crop_revision(camera)
         self.writer = None
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
