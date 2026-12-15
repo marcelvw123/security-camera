@@ -115,6 +115,31 @@ class ClipReplayTests(unittest.TestCase):
             self.assertTrue(any(isinstance(group[0],dict) and 'motion_regions' in group[0] for group in callbacks))
 
 class ClipTestUploadTests(unittest.TestCase):
+    def test_url_import_keeps_signed_query_and_starts_the_replay(self):
+        import io
+        from urllib.parse import urlparse
+        import webapp
+
+        url = 'https://example.test/video.mp4?sig=encoded%2Bvalue'
+        video = b'\x00\x00\x00\x18ftypisom'
+        handler = MagicMock()
+        handler.headers = {'Content-Length': str(len(url))}
+        handler.rfile = io.BytesIO(url.encode())
+        detector = MagicMock()
+        detector.health.return_value = 'ready'
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ClipReplay(directory)
+            with patch.object(webapp, 'CLIP_REPLAY', manager), patch.object(webapp, 'OBJECT_DETECTOR', detector), \
+                 patch('shutil.disk_usage', return_value=MagicMock(free=10_000_000_000)), \
+                 patch('replay_url.download_replay_url', side_effect=lambda _, output, limit: output.write(video)) as download, \
+                 patch.object(manager, 'start') as start:
+                webapp.SecurityCameraWebHandler.handle_clip_test(
+                    handler, urlparse('/api/clip-test?source=url&recorded_at=2026-11-20T22%3A15'))
+            self.assertEqual(download.call_args.args[0], url)
+            self.assertEqual(start.call_args.args[0].read_bytes(), video)
+            self.assertNotIn('encoded%2Bvalue', str(manager.snapshot()))
+            self.assertEqual(handler.send_json.call_args.args[1], 202)
+
     def test_upload_streams_bytes_and_starts_with_selected_camera(self):
         import io
         from urllib.parse import urlparse
@@ -174,16 +199,14 @@ class StageSelectionTests(unittest.TestCase):
             self.assertEqual(source.suffix,'.jpg')
             self.assertEqual(manager.snapshot()['stage'],'scenario')
 
-    def test_full_frame_scenario_uses_person_verification(self):
+    def test_full_frame_scenario_counts_people_in_one_pass(self):
         from object_detection import process_scene_frame
         from types import SimpleNamespace
         model=MagicMock(); model.names={0:'person'}
         model.predict.return_value=[SimpleNamespace(boxes=SimpleNamespace(
             xyxy=[[0,0,20,40],[30,0,50,40]],conf=[.9,.8],cls=[0,0]))]
-        verified=[{'label':'person','box':[0.,0.,20.,40.],'confidence':.9,'verified':True,'verification_box':[0.,0.,20.,40.]},
-                  {'label':'person','box':[30.,0.,50.,40.],'confidence':.8,'verified':True,'verification_box':[30.,0.,50.,40.]}]
-        with patch('person_verifier.verify_scene_people',return_value=verified):
-            detections, details=process_scene_frame(model,np.zeros((64,64,3),dtype=np.uint8),'2026-11-20T14:00:00+02:00',MagicMock())
+        detections, details=process_scene_frame(model,np.zeros((64,64,3),dtype=np.uint8),'2026-11-20T14:00:00+02:00')
+        model.predict.assert_called_once()
         self.assertEqual(len(detections),2)
         self.assertEqual(details['scenarios'][0]['scenario'],'two_or_more_people')
         self.assertTrue(details['motion_skipped'])

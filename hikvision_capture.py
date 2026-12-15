@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 class HikvisionCapture:
-    def __init__(self, url, verification_code, timeout=10):
+    def __init__(self, url, verification_code, timeout=10, sample_fps=None):
         node = os.environ.get('HIKVISION_NODE_BINARY') or shutil.which('node') or shutil.which('nodejs') or str(Path.home() / '.local/share/securitycamera/node/bin/node')
         if not node:
             raise RuntimeError('Node.js is required for encrypted Hikvision cameras')
@@ -18,7 +18,7 @@ class HikvisionCapture:
         self.buffer = bytearray()
         self.process = subprocess.Popen([node, str(Path(__file__).parent / 'hikvision' / 'bridge.js')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            self.process.stdin.write((json.dumps({'url':url, 'verification_code':verification_code})+'\n').encode())
+            self.process.stdin.write((json.dumps({'url':url, 'verification_code':verification_code, 'sample_fps':sample_fps})+'\n').encode())
             self.process.stdin.close()
         except Exception:
             self.release()

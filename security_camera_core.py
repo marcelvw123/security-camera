@@ -1074,6 +1074,7 @@ def run_detection(
     motion_record_interval_provider=None,
     capture_factory=None,
     instant_human_areas_provider=None,
+    object_main_stream=None,
     motion_recording_started=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
@@ -1171,8 +1172,6 @@ def run_detection(
                 motion_detector = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50, detectShadows=True)
                 preroll.clear()
                 if object_recorder is not None:
-                    object_recorder.motion_association.clear()
-                    object_recorder.moving_object_gate.clear()
                     object_recorder.weak_motion_vehicle.clear()
                     object_recorder.detector.remove(object_recorder.camera)
                 if difference is not None:
@@ -1347,7 +1346,6 @@ def run_detection(
             skip_detection_for_recording = False
             detection_due = DETECTION_INTERVAL_SECONDS <= 0 or loop_now >= next_detection_time
             motion_boxes = []
-            motion_pair = None
             motion_detected = False
             matched_objects = set()
             relevant_objects = set()
@@ -1366,19 +1364,15 @@ def run_detection(
                 if difference is not None:
                     try:
                         primed = (difference.previous_time is not None and 0 < loop_now - difference.previous_time <= difference.max_gap_seconds)
-                        previous_motion_frame, previous_motion_time = difference.previous, difference.previous_time
                         candidate_boxes = difference.observe(frame, loop_now)
                         if primed:
                             motion_boxes = candidate_boxes
-                            motion_pair = (previous_motion_frame, difference.previous, loop_now - previous_motion_time)
                     except Exception:
                         logging.exception('Frame difference failed for %s; falling back to background detection', window_title)
                         difference = None
                 motion_detected = bool(motion_boxes) and loop_now >= motion_ready_at
                 if replay and replay_check_callback and motion_detected:
                     replay_check_callback([{'motion_regions': [list(box) for box in motion_boxes], 'captured_at': replay_capture_at}])
-                if object_recorder is not None and loop_now >= motion_ready_at:
-                    object_recorder.motion_association.add(loop_now, motion_boxes, frame.shape[1], frame.shape[0])
                 if writer is not None and motion_detected and not motion_clip_fixed_duration:
                     clip_end_time = max(clip_end_time, loop_now + MOTION_QUIET_SECONDS)
                 if shadow is not None:
@@ -1400,6 +1394,12 @@ def run_detection(
                     if not upload_on_motion:
                         results = run_yolo_detection(model, frame)
 
+                        if exclusions and not replay and results[0].boxes is not None:
+                            from object_detection import detection_center_excluded
+                            result = results[0]
+                            retained = [index for index, box in enumerate(result.boxes.xyxy.tolist())
+                                        if not detection_center_excluded(box, frame.shape, exclusions)]
+                            results = [result[retained]]
                         annotated_frame = results[0].plot()
                         draw_motion_boxes(annotated_frame, motion_boxes)
                         detected_object_names = detected_object_names_from_result(model, results[0])
@@ -1566,7 +1566,22 @@ def run_detection(
                 try:
                     instant_options = (dict(instant_areas=instant_human_areas_provider())
                                        if instant_human_areas_provider else {})
-                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected else None, motion_pair if motion_detected else None, captured_at=replay_capture_at, **instant_options)
+                    if exclusions and not replay:
+                        instant_options["excluded_areas"] = exclusions
+                    if object_main_stream is not None:
+                        if motion_detected:
+                            sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
+                            if sample is not None:
+                                sampled_at, captured_at, main_frame = sample
+                                object_recorder.detector.submit(
+                                    object_recorder.camera, main_frame, sampled_at, motion_boxes,
+                                    captured_at=captured_at, **instant_options)
+                            elif not main_available:
+                                # Preserve live detection while the main stream starts or reconnects.
+                                object_recorder.detector.submit(
+                                    object_recorder.camera, frame, loop_now, motion_boxes, **instant_options)
+                        instant_options["submit_instant"] = False
+                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at, **instant_options)
                     if replay and checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_result_callback:

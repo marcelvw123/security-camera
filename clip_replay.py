@@ -183,8 +183,6 @@ class ClipReplay:
                     scenarios.append(event)
             labels = [item[0] for item in detections]
             decisions = []
-            if details.get('person_verification_error'):
-                decisions.append('person verification unavailable; group alert suppressed')
             if not scenarios:
                 decisions.append('no person notification scenario matched')
             checks([(timestamp, labels, None, scenarios, decisions, 'full', [], details)])

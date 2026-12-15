@@ -82,8 +82,9 @@ class SharedObjectDetector:
     """Keep the first waiting frame per camera until analysis starts."""
     QUEUE_CAPACITY = 8
 
-    def __init__(self, model_path, interval=1.0):
+    def __init__(self, model_path, interval=1.0, *, archive_frames=True):
         self.model_path = Path(model_path)
+        self.archive_frames = archive_frames
         self.weak_model_path = os.getenv('WEAK_MOTION_MODEL', '').strip()
         self.interval = interval
         self.condition = threading.Condition()
@@ -102,17 +103,17 @@ class SharedObjectDetector:
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
-    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None):
-        if not motion_boxes and not instant_areas:
+    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, *, excluded_areas=()):
+        if not motion_boxes:
             return
-        return self._enqueue(camera, frame, timestamp, motion_boxes, motion_pair,
-                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas)
+        return self._enqueue(camera, frame, timestamp, motion_boxes,
+                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas, excluded_areas)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
-        return self._enqueue(camera, frame, timestamp, None, None, captured_at, 'scene', instant_areas)
+        return self._enqueue(camera, frame, timestamp, None, captured_at, 'scene', instant_areas)
 
-    def _enqueue(self, camera, frame, timestamp, motion_boxes, motion_pair, captured_at, mode, instant_areas):
+    def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas, excluded_areas=()):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
@@ -121,8 +122,8 @@ class SharedObjectDetector:
                 return False
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
-                                    list(motion_boxes or []), motion_pair, captured_at, mode, instant_areas,
-                                    uuid.uuid4().hex, time.monotonic())
+                                    list(motion_boxes or []), captured_at, mode, instant_areas,
+                                    uuid.uuid4().hex, time.monotonic(), tuple(excluded_areas))
             self.condition.notify()
             return True
 
@@ -139,7 +140,7 @@ class SharedObjectDetector:
                 'processing_seconds': (round(now - self.processing_started, 1)
                                        if self.processing_started is not None else None),
                 'processing_frame_id': self.processing_sample[0] if self.processing_sample else None,
-                'waiting': [{'camera': camera, 'frame_id': sample[8], 'seconds': round(now - sample[9], 1)}
+                'waiting': [{'camera': camera, 'frame_id': sample[7], 'seconds': round(now - sample[8], 1)}
                             for camera, sample in self.pending.items()],
                 'last_processed': ({'frame_id': self.last_processed[0], 'camera': self.last_processed[1],
                                     'labels': self.last_processed[3], 'failed': self.last_processed[4]}
@@ -155,7 +156,7 @@ class SharedObjectDetector:
                 return self.processing_sample[1]
             if self.last_processed and self.last_processed[0] == frame_id:
                 return self.last_processed[2]
-            return next((sample[0] for sample in self.pending.values() if sample[8] == frame_id), None)
+            return next((sample[0] for sample in self.pending.values() if sample[7] == frame_id), None)
 
     def remove(self, camera):
         if self.remote_shadow:
@@ -193,65 +194,35 @@ class SharedObjectDetector:
         try:
             import torch
             from ultralytics import YOLO
-            from moving_object_gate import MovingObjectGate
             torch.set_num_threads(2)
             if not self.model_path.is_file():
                 raise FileNotFoundError('Object model file not found')
+            from analyzed_frames import AnalyzedFrames
+            archive = (AnalyzedFrames(Path.home() / 'SecurityCamera' / 'analyzed_frames')
+                       if self.archive_frames else None)
             model = YOLO(str(self.model_path))
-            verifier_path = self.model_path.parent / 'yolo11s.pt'
-            person_verifier = None
-            if verifier_path.is_file():
-                try:
-                    person_verifier = YOLO(str(verifier_path))
-                except Exception:
-                    logging.exception('Person verifier could not load; group notifications disabled')
-            else:
-                logging.warning('Person verifier missing; group notifications disabled: %s', verifier_path)
-            gates = {}
-            self.status = 'ready' if person_verifier is not None else 'degraded'
+            self.status = 'ready'
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
                     camera, sample = self.pending.popitem(last=False)
-                    frame, timestamp, generation, regions, motion_pair, captured_at, mode, instant_areas, frame_id, _ = sample
+                    frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _, excluded_areas = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
                     self.processing_sample = (frame_id, frame)
-                if camera not in gates or gates[camera][0] != generation:
-                    gates[camera] = (generation, MovingObjectGate())
                 try:
-                    if mode == 'scene':
-                        detections, crop_result = process_scene_frame(model, frame, captured_at, person_verifier)
-                    elif regions:
-                        detections, crop_result = process_motion_frame(
-                            model, frame, regions, motion_pair, gates[camera][1], timestamp, person_verifier)
-                    else:
-                        detections, crop_result = [], {}
-                    if instant_areas:
-                        from motion_crop import detect_instant_people
-                        people_by_area = [detect_instant_people(model, frame, area) for area in instant_areas]
-                        crop_result.update(instant_areas=instant_areas, instant_people_by_area=people_by_area)
-                        if mode == 'scene':
-                            occupied = [area for area, people in zip(instant_areas, people_by_area) if people]
-                            if occupied:
-                                crop_result['scenarios'] = [instant_human_event(
-                                    instant_areas, occupied, [p for group in people_by_area for p in group], captured_at)]
-                        existing = {tuple(box) for label, box, _ in detections if label == 'person'}
-                        for people in people_by_area:
-                            for person in people:
-                                box = tuple(person['box'])
-                                if box not in existing:
-                                    detections.append(('person', person['box'], person['confidence']))
-                                    existing.add(box)
-                    crop_result['captured_at'] = captured_at
-                    if crop_result.get('person_verification_error'):
-                        self.status = 'degraded'
-                    elif 'person_verification' in crop_result:
-                        self.status = 'ready'
+                    detections, crop_result = process_detector_sample(
+                        model, frame, mode, regions, captured_at, instant_areas, excluded_areas)
                 except Exception:
                     logging.exception('Motion-gated detection failed for %s', camera)
                     detections, crop_result = [], {'motion_regions': regions,
                                                   'error': 'motion-gated inference failed'}
+                if archive is not None:
+                    archive.submit(camera, frame_id, frame, {
+                        'captured_at': captured_at,
+                        'failed': bool(crop_result.get('error')),
+                        'detections': crop_result.get('full_frame_detections', []),
+                    })
                 with self.condition:
                     self.processing_camera = None
                     self.processing_started = None
@@ -279,67 +250,56 @@ def predict_full_frame(model, frame):
             for box, conf, cls in zip(scene.boxes.xyxy, scene.boxes.conf, scene.boxes.cls)]
 
 
-def verify_full_people(person_verifier, frame, candidates, comparison):
-    from notification_scenarios import count_people, crop_person_supported
-    comparison['verified_full_people'] = []
-    candidate_count = count_people(candidates)
-    if not candidate_count:
-        return
-    if person_verifier is None:
-        if candidate_count >= 2:
-            comparison['person_verification_error'] = 'person verifier unavailable'
-        return
-    try:
-        if candidate_count >= 2:
-            from person_verifier import verify_scene_people
-            checked = verify_scene_people(person_verifier, frame, candidates)
-            comparison['person_verification'] = checked
-            comparison['verified_full_people'] = [
-                {**item, 'box': item['verification_box']} for item in checked if item['verified']]
-        if count_people(comparison['verified_full_people']) < 2:
-            scene_people = [item for item in predict_full_frame(person_verifier, frame) if item['label'] == 'person']
-            if count_people(scene_people) >= 2 and any(
-                item['label'] == 'person' and crop_person_supported(item, scene_people, frame.shape[0], float('inf'))
-                for item in candidates
-            ):
-                comparison['verified_full_people'] = scene_people
-                comparison['person_verification_source'] = 'full_scene'
-    except Exception:
-        logging.exception('Person verification failed')
-        comparison['person_verification_error'] = 'person verification failed'
+def process_detector_sample(model, frame, mode, regions, captured_at, instant_areas, excluded_areas=()):
+    if mode == 'scene':
+        detections, crop_result = process_scene_frame(model, frame, captured_at)
+    elif regions:
+        detections, crop_result = process_motion_frame(model, frame, regions, excluded_areas)
+    else:
+        return [], {}
+    if instant_areas:
+        from motion_crop import people_in_area
+        people_by_area = [people_in_area(crop_result['full_frame_detections'], frame.shape, area) for area in instant_areas]
+        crop_result.update(instant_areas=instant_areas, instant_people_by_area=people_by_area)
+        if mode == 'scene':
+            occupied = [area for area, people in zip(instant_areas, people_by_area) if people]
+            if occupied:
+                crop_result['scenarios'] = [instant_human_event(
+                    instant_areas, occupied, [p for group in people_by_area for p in group], captured_at)]
+    crop_result['captured_at'] = captured_at
+    return detections, crop_result
 
 
-def process_scene_frame(model, frame, captured_at, person_verifier=None):
+def process_scene_frame(model, frame, captured_at):
     """Start at full-frame object detection; evaluate the normal final scenario rules."""
-    from notification_scenarios import evaluate_person_scenario, scenario_people
+    from notification_scenarios import evaluate_person_scenario
     full = predict_full_frame(model, frame)
     details = {'full_frame_detections': full, 'combined': full, 'full_frame_ran': True,
                'motion_skipped': True, 'captured_at': captured_at}
-    verify_full_people(person_verifier, frame, full, details)
-    people = scenario_people(full, full, details['verified_full_people'])
-    event = evaluate_person_scenario(people, captured_at)
+    event = evaluate_person_scenario(full, captured_at)
     details['scenarios'] = [event] if event else []
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
 
-def process_motion_frame(model, frame, regions, motion_pair, gate, timestamp, person_verifier=None):
-    """Detect the whole frame, then match detections against motion evidence."""
-    from motion_flow import motion_flow_evidence
-    height, width = frame.shape[:2]
+def detection_center_excluded(box, frame_shape, excluded_areas):
+    height, width = frame_shape[:2]
+    left, top, right, bottom = box
+    center_x = (left + right) / (2 * width)
+    center_y = (top + bottom) / (2 * height)
+    return any(x <= center_x < x + w and y <= center_y < y + h
+               for x, y, w, h in excluded_areas)
+
+
+def process_motion_frame(model, frame, regions, excluded_areas=()):
+    """Scan the full frame once after camera motion triggers submission."""
     full = predict_full_frame(model, frame)
-    flows = None
-    if motion_pair is not None and full:
-        try:
-            flows = motion_flow_evidence(*motion_pair, [item['box'] for item in full], width, height)
-        except Exception:
-            logging.exception('Image motion calculation failed; using tracked observations')
-    gated = gate.observe(full, regions, timestamp, width, height, flows)
-    comparison = {'motion_regions': regions, 'flow_evidence': flows, 'moving_gate': gated,
-                  'full_frame_detections': full, 'combined': full, 'full_frame_ran': True}
-    if not any(item['qualified'] for item in gated):
-        return [], comparison
-    verify_full_people(person_verifier, frame, full, comparison)
-    return [(item['label'], item['box'], item['confidence']) for item in full], comparison
+    if excluded_areas:
+        full = [item for item in full
+                if not detection_center_excluded(item['box'], frame.shape, excluded_areas)]
+    details = {'motion_regions': regions, 'full_frame_detections': full,
+               'combined': full, 'full_frame_ran': True}
+    return [(item['label'], item['box'], item['confidence']) for item in full], details
+
 
 class RemoteVehicleShadow:
     """Send only the latest sampled frame per camera through a local SSH tunnel."""
@@ -527,10 +487,6 @@ class ObjectClipRecorder:
         self.gate = ObjectGate()
         from alert_policy import AlertPolicy
         self.alert_policy = AlertPolicy()
-        from motion_association import MotionAssociation
-        self.motion_association = MotionAssociation()
-        from moving_object_gate import MovingObjectGate
-        self.moving_object_gate = MovingObjectGate()
         from weak_motion_vehicle import WeakMotionVehicle
         self.weak_motion_vehicle = WeakMotionVehicle()
         self.last_idle_submit = None
@@ -543,20 +499,22 @@ class ObjectClipRecorder:
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True):
+    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=()):
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
         configured = {tuple(area) for area in instant_areas or []}
         self.last_instant_person = {area: last for area, last in self.last_instant_person.items() if area in configured}
-        if instant_areas and submit_instant:
+        exclusion_options = {'excluded_areas': excluded_areas} if excluded_areas else {}
+        if motion_boxes and instant_areas and submit_instant:
             self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
-                                 captured_at=captured_at, instant_areas=instant_areas)
+                                 captured_at=captured_at, instant_areas=instant_areas, **exclusion_options)
         elif motion_boxes:
             if captured_at is None:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair)
+                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair, **exclusion_options)
             else:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair, captured_at=captured_at)
+                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
+                                     captured_at=captured_at, **exclusion_options)
         result = self.detector.take(self.camera)
         found = []
         checked = []
@@ -566,8 +524,6 @@ class ObjectClipRecorder:
             crop_result = result[4] if len(result) > 4 else None
             labels = [d[0] for d in detections]
             boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
-            height, width = (captured if captured is not None else frame).shape[:2]
-            associations = self.motion_association.check(boxes, timestamp, width, height)
             decisions, events = [], []
             if instant_areas and (crop_result or {}).get('instant_areas') == instant_areas:
                 new_areas, new_people = [], []
@@ -583,8 +539,8 @@ class ObjectClipRecorder:
                         del self.last_instant_person[key]
                 if new_areas:
                     events.append(instant_human_event(instant_areas, new_areas, new_people, crop_result['captured_at']))
-            qualified = [item for item in (crop_result or {}).get('moving_gate', []) if item.get('qualified')]
-            for item in qualified:
+            full = (crop_result or {}).get('full_frame_detections', boxes) if (crop_result or {}).get('full_frame_ran') else []
+            for item in full:
                 label = item.get('label')
                 category = 'vehicle' if label in VEHICLES else label
                 if category not in ('person', 'vehicle'):
@@ -596,13 +552,9 @@ class ObjectClipRecorder:
                 self.last_motion_event[category] = timestamp
                 found.append(category)
             # Scene rules are evaluated independently of the recording cooldown.
-            # A moving vehicle may reveal two people in the same full frame.
-            if qualified and (crop_result or {}).get('full_frame_ran'):
-                from notification_scenarios import evaluate_person_scenario, motion_scenario_people
-                if crop_result.get('person_verification_error'):
-                    decisions.append('person verification unavailable; group alert suppressed')
-                people = motion_scenario_people(qualified, crop_result.get('verified_full_people', []))
-                event = evaluate_person_scenario(people, crop_result.get('captured_at'))
+            if full:
+                from notification_scenarios import evaluate_person_scenario
+                event = evaluate_person_scenario(full, crop_result.get('captured_at'))
                 if event and not events:
                     previous = self.last_scenario_alert.get(event['scenario'])
                     if previous is None or timestamp - previous >= 20:
@@ -612,20 +564,25 @@ class ObjectClipRecorder:
                         decisions.append('person scenario in cooldown')
                 elif not event:
                     decisions.append('no person notification scenario matched')
-            if crop_result and not qualified:
-                decisions.append('motion checks did not confirm a moving object')
+            if crop_result and not boxes:
+                decisions.append('no objects detected')
             evidence = self.save_evidence(captured, boxes) if events or (labels and (motion_active or self.writer)) else None
             for event in events:
                 logging.info('Alert event camera=%s source=full_frame object=%s reason=%s',
                              self.camera, event['label'], event['reason'])
-            checked.append((timestamp, labels, evidence, events, decisions, 'full', associations, crop_result))
+            checked.append((timestamp, labels, evidence, events, decisions, 'full', [], crop_result))
         has_alert = any(check[3] for check in checked)
-        exact_trigger = (timestamp, captured) if has_alert and captured is not None and self.send_alerts else None
+        exact_trigger = None
+        if has_alert and captured is not None and self.send_alerts:
+            import cv2
+            trigger_frame = captured if captured.shape == frame.shape else cv2.resize(
+                captured, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+            exact_trigger = (timestamp, trigger_frame)
         if has_alert and not found:
             found.append('person')
         if exact_trigger is not None and self.writer is not None:
             self.close()
-        if found and self.writer is None and (motion_active or any(check[3] for check in checked)):
+        if found and self.writer is None:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 if shutil.disk_usage(self.output_dir).free >= self.min_free_bytes:
                     name = ''.join(c if c.isalnum() or c in '_-' else '_' for c in self.camera)

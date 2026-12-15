@@ -13,34 +13,38 @@ class ActiveMotionGateTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_full_frame_inference_runs_before_motion_qualification(self):
+    def test_first_scan_accepts_object_outside_motion_region(self):
         frame = np.zeros((100, 100, 3), np.uint8)
         model, gate = MagicMock(), MagicMock()
         gate.observe.return_value = [{'label': 'bus', 'qualified': False}]
         full = [{'label': 'bus', 'confidence': .8, 'box': [10, 10, 30, 30]}]
         regions = [(60, 60, 20, 20)]
         with patch('object_detection.predict_full_frame', return_value=full) as predict:
-            detections, result = process_motion_frame(model, frame, regions, None, gate, 1)
-        self.assertEqual(detections, [])
+            detections, result = process_motion_frame(model, frame, regions)
+        self.assertEqual(detections, [('bus', full[0]['box'], .8)])
         self.assertTrue(result['full_frame_ran'])
         self.assertEqual(result['full_frame_detections'], full)
         predict.assert_called_once_with(model, frame)
-        gate.observe.assert_called_once_with(full, regions, 1, 100, 100, None)
+        self.assertNotIn('moving_gate', result)
 
-    def test_motion_in_smaller_region_can_qualify(self):
-        from moving_object_gate import MovingObjectGate
+    def test_priority_areas_share_one_scan_in_live_and_replay(self):
+        from object_detection import process_detector_sample
         frame = np.zeros((100, 100, 3), np.uint8)
-        gate = MovingObjectGate()
-        model = MagicMock()
-        regions = [(0, 0, 55, 60), (75, 75, 12, 12)]
-        person = {'label': 'person', 'confidence': .9, 'box': [76, 75, 88, 90]}
-        later = {**person, 'box': [80, 75, 92, 90]}
-        with patch('object_detection.predict_full_frame', side_effect=[[person], [later]]):
-            first, _ = process_motion_frame(model, frame, regions, None, gate, 1)
-            second, result = process_motion_frame(model, frame, regions, None, gate, 2)
-        self.assertEqual(first, [])
-        self.assertEqual(second, [('person', later['box'], .9)])
-        self.assertTrue(result['moving_gate'][0]['qualified'])
+        person = {'label': 'person', 'box': [10, 10, 20, 30], 'confidence': .8}
+        car = {**person, 'label': 'car', 'box': [70, 70, 90, 90]}
+        areas = [[0, 0, .5, .5], [.1, .1, .2, .2], [.6, .6, .4, .4]]
+        for mode, regions in [('scene', []), ('motion', [(10, 10, 20, 20)])]:
+            with self.subTest(mode=mode, regions=regions):
+                with patch('object_detection.predict_full_frame', return_value=[person, car]) as scan:
+                    detections, details = process_detector_sample(
+                        MagicMock(), frame, mode, regions,
+                        '2026-11-20T14:00:00+02:00', areas)
+                scan.assert_called_once()
+                self.assertEqual(details['instant_people_by_area'], [[person], [person], []])
+                self.assertEqual(sum(label == 'person' for label, _, _ in detections), 1)
+                if mode == 'scene':
+                    self.assertEqual(details['scenarios'][0]['person_count'], 1)
+                    self.assertEqual(details['scenarios'][0]['scenario'], 'instant_human')
 
     def test_static_full_frame_label_cannot_start_clip_or_alert(self):
         detector=MagicMock();detector.take.return_value=(1,100,[('bus',[10,10,50,50],.8)],None,
@@ -67,5 +71,5 @@ class ActiveMotionGateTests(unittest.TestCase):
         detector=MagicMock();detector.take.return_value=None
         with tempfile.TemporaryDirectory() as directory:
             recorder=ObjectClipRecorder(detector,'camera',directory,MagicMock(),MagicMock(),MagicMock(),0)
-            recorder.observe(np.zeros((100,100,3),np.uint8),1,False)
+            recorder.observe(np.zeros((100,100,3),np.uint8),1,False, instant_areas=[[0,0,1,1]])
             detector.submit.assert_not_called()

@@ -73,10 +73,10 @@ def scenario_people(full_detections, combined_detections, verified_people=None):
     return (full_people or [item for item in combined_detections if item.get('label') == 'person'])[:1]
 
 
-def motion_scenario_people(qualified, verified_people):
+def motion_scenario_people(qualified, full_detections):
     """For overnight singles, count only the person whose own track moved."""
-    if count_people(verified_people) >= 2:
-        return verified_people
+    if count_people(full_detections) >= 2:
+        return [item for item in full_detections if item.get('label') == 'person']
     return [item for item in qualified if item['label'] == 'person' and item.get('person_track_moved')][:1]
 
 
