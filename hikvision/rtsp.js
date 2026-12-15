@@ -43,9 +43,14 @@ class RtspClient extends EventEmitter {
     return this.url.toString();
   }
 
-  async start() {
+  async describe() {
     await this._connect();
     const describe = await this._request('DESCRIBE', this.baseUrl, { Accept: 'application/sdp' });
+    return describe;
+  }
+
+  async start() {
+    const describe = await this.describe();
     const sdp = describe.body.toString('utf8');
     const base = describe.headers['content-base'] || describe.headers['content-location'] || this.baseUrl;
     const track = parseSdp(sdp);

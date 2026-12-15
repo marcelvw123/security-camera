@@ -13,6 +13,7 @@ import logging
 import mimetypes
 import os
 import signal
+import subprocess
 import shutil
 import sys
 import threading
@@ -27,7 +28,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from app_config import load_dotenv
-from camera_discovery import DiscoveredStream, discover_nvr_streams
+from camera_discovery import DiscoveredStream
+import web_discovery
 from camera_registry import CameraRegistry
 from archive_client import archive_request, list_archive
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
@@ -42,11 +44,11 @@ from security_camera_core import (
     OUTPUT_DIR,
     OBJECT_OUTPUT_DIR,
     build_rtsp_url,
-    can_open_rtsp_channel,
     run_detection,
 )
 
 
+SCAN_LOCK = threading.Lock()
 LOG_FILE = "security_camera_web.log"
 DEFAULT_MOTION_SENSITIVITY = 5
 EXCLUSIONS_FILE = Path(__file__).resolve().parent / "motion_exclusions.json"
@@ -1024,14 +1026,25 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.send_json({'error': 'Upload failed.'}, HTTPStatus.BAD_REQUEST)
 
     def handle_scan(self):
-        payload = self.read_json()
-        settings = payload.get("settings", {})
-        messages = []
-
-        def progress(message):
-            messages.append(message)
-
-        streams = discover_nvr_streams(settings, can_open_rtsp_channel, progress_callback=progress)
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        settings = self.read_json().get("settings", {})
+        if not isinstance(settings, dict) or not settings.get("ip_address"):
+            return self.send_json({"error": "Enter the DVR address."}, HTTPStatus.BAD_REQUEST)
+        if not SCAN_LOCK.acquire(blocking=False):
+            return self.send_json({"error": "A camera scan is already running. Please wait a moment."},
+                                  HTTPStatus.CONFLICT)
+        try:
+            streams, messages = web_discovery.discover(settings)
+        except subprocess.TimeoutExpired:
+            return self.send_json({"error": "Discovery timed out. Check the DVR address and RTSP port."},
+                                  HTTPStatus.GATEWAY_TIMEOUT)
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, KeyError, TypeError):
+            return self.send_json({"error": "Could not read the DVR stream list."}, HTTPStatus.BAD_GATEWAY)
+        except ValueError as error:
+            return self.send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+        finally:
+            SCAN_LOCK.release()
         APP_STATE.scan_messages = messages
         self.send_json({"streams": [stream_to_json(stream) for stream in streams], "messages": messages})
 
@@ -2154,32 +2167,50 @@ INDEX_HTML = r"""<!doctype html>
       await pollWorkers();
     }
 
+    let activeScan;
     async function scanStreams() {
+      const controller = new AbortController();
+      activeScan = controller;
+      const timer = setTimeout(() => controller.abort(), 30000);
       $("scanButton").disabled = true;
-      $("scanStatus").textContent = "Connecting: trying ONVIF discovery, then RTSP probing...";
-      $("connectionMessage").textContent = "Searching for cameras…";
+      $("scanStatus").textContent = "Checking DVR video channels…";
+      $("connectionMessage").textContent = "Checking video channels (up to 30 seconds)…";
       setStatus("Scanning");
       try {
-        const data = await jsonFetch("/api/scan", { settings: settings() });
+        const requested = settings();
+        const data = await jsonFetch("/api/scan", { settings: requested }, controller.signal);
+        if (activeScan !== controller) return;
+        if (JSON.stringify(requested) !== JSON.stringify(settings())) throw new Error("Settings changed. Connect again.");
+        if (!data.streams.length) throw new Error("No video channels found. Check your DVR settings.");
         state.streams = data.streams;
-        state.sensitivities = {};
         $("scanStatus").textContent = data.messages.join("\n") || `Found ${data.streams.length} stream(s).`;
-        if (!data.streams.length) {
-          $("scanStatus").textContent += "\nNo streams found. Add a manual channel if you know the channel number.";
-        }
         renderStreams();
         saveState();
-        $("connectionMessage").textContent = data.streams.length ? `Found ${data.streams.length} stream(s).` : "No streams found. You can add a manual channel below.";
-        if (data.streams.length) $("connectionDialog").close();
+        $("connectionMessage").textContent = data.messages.join(" ");
+        $("connectionDialog").close();
         setStatus("Ready");
       } catch (error) {
-        $("connectionMessage").textContent = error.message;
-        $("scanStatus").textContent = error.message;
+        if (activeScan !== controller) return;
+        const message = controller.signal.aborted ? "Connection timed out. Check the DVR address and port." : error.message;
+        $("connectionMessage").textContent = message;
+        $("scanStatus").textContent = message;
         setStatus("Error");
       } finally {
-        $("scanButton").disabled = false;
+        clearTimeout(timer);
+        if (activeScan === controller) {
+          activeScan = null;
+          $("scanButton").disabled = false;
+        }
       }
     }
+
+    $("connectionDialog").addEventListener("close", () => {
+      if (!activeScan) return;
+      activeScan.abort();
+      activeScan = null;
+      $("scanButton").disabled = false;
+      setStatus("Ready");
+    });
 
     function addManualChannel() {
       const channel = $("manualChannel").value.trim();
