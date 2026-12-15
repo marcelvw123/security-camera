@@ -435,7 +435,9 @@ class ObjectClipRecorder:
                 decisions.append('no confirmed restricted priority area alert')
             if crop_result and not boxes:
                 decisions.append('no objects detected')
-            evidence = self.save_evidence(captured, boxes) if events or (labels and (motion_active or self.writer)) else None
+            # A delayed result can start a clip below after motion has already ended.
+            save_frame = events or (labels and (motion_active or self.writer or found))
+            evidence = self.save_evidence(captured, boxes) if save_frame else None
             for event in events:
                 logging.info('Alert event camera=%s source=full_frame object=%s reason=%s',
                              self.camera, event['label'], event['reason'])

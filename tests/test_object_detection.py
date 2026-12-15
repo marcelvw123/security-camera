@@ -81,6 +81,28 @@ class ObjectClipTests(unittest.TestCase):
             save.assert_not_called()
             self.assertIsNone(recorder.writer)
 
+    def test_late_car_result_starts_clip_with_original_detection_image(self):
+        import cv2
+        from motion_clip_metadata import load_metadata
+
+        detector = MagicMock()
+        captured = np.zeros((100, 100, 3), np.uint8)
+        current = np.full_like(captured, 255)
+        detector.take.return_value = (1, 100, [detection('car', 20, y=30, w=40, h=40)],
+                                      captured, {'full_frame_ran': True})
+        with tempfile.TemporaryDirectory() as directory, patch('motion_preroll.AsyncPreRollWriter') as writer:
+            writer.return_value.path = Path(directory) / 'clip.mp4'
+            recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(),
+                                          MagicMock(), MagicMock(), min_free_bytes=0)
+            checks = recorder.observe(current, 2, motion_active=False)
+            metadata = load_metadata(writer.return_value.path)
+            self.assertEqual(metadata['objects'], ['car'])
+            self.assertNotIn('evidence_unavailable', metadata)
+            self.assertEqual(metadata['evidence'], [checks[0][2]])
+            saved = cv2.imread(str(Path(directory) / 'detection_frames' / checks[0][2]))
+            self.assertLess(int(saved[95, 95, 0]), 10)  # Original sample, not the live frame.
+            self.assertGreater(int(saved[30, 20, 1]), 100)  # Annotated box.
+
     def test_evidence_is_saved_as_an_annotated_source_frame(self):
         import cv2
         detector = MagicMock()
