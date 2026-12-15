@@ -54,3 +54,10 @@ vehicle_detection_areas.json
 instant_human_areas.json
 
 /tests/fixtures/replay_media/
+
+# Detection job media, local compiler caches and runtime log
+/person_detection/jobs/
+/person_detection/work/*
+!/person_detection/work/test_vision.swift
+security_camera_web.log
+!/promo/iris-preview.mp4

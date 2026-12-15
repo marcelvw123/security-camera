@@ -1612,7 +1612,7 @@ INDEX_HTML = r"""<!doctype html>
     }
     .evidence-details { margin-top: 8px; min-width: 0; }
     .evidence-details summary { color: var(--accent-dark); cursor: pointer; font-size: 12px; font-weight: 650; }
-    .media-more { display: flex; justify-content: center; margin-top: 12px; }
+    .media-more { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 12px; }
     .media-more button { min-height: 30px; padding: 5px 14px; }
     .media-more[hidden] { display: none; }
     .media-tabs {
@@ -1778,6 +1778,11 @@ INDEX_HTML = r"""<!doctype html>
           </form>
         </dialog>
         <div id="clipList" class="clip-list"></div>
+        <nav id="motionClipPagination" class="media-more" aria-label="Motion clips pagination" hidden>
+          <button id="previousMotionClips" class="secondary" type="button">Previous</button>
+          <span id="motionClipPage" role="status"></span>
+          <button id="nextMotionClips" class="secondary" type="button">Next</button>
+        </nav>
         <div id="mediaMore" class="media-more" hidden><button id="loadMoreMedia" class="secondary" type="button">Show more</button></div>
       </section>
     </div>
@@ -1854,6 +1859,8 @@ INDEX_HTML = r"""<!doctype html>
       mediaItems: [],
       mediaPage: 0,
       mediaHasMore: false,
+      motionClipPage: 0,
+      archiveUnavailable: false,
       mediaFolders: [
         { key: "clips", label: "Motion clips", type: "video" }
       ],
@@ -2031,15 +2038,21 @@ INDEX_HTML = r"""<!doctype html>
       return `${checks.length} recent ${checks.length === 1 ? 'check' : 'checks'} · ${result}${errors ? ` · ${errors} ${errors === 1 ? 'error' : 'errors'}` : ''}`;
     }
 
+    const MOTION_CLIPS_PER_PAGE = 10;
+
     function renderMedia() {
       const list = $("clipList");
       renderMediaTabs();
-      if (!state.mediaItems.length) {
-        list.innerHTML = `<div class="status">No saved media found.</div>`;
-        return;
-      }
+      const motion = state.activeMediaFolder === "clips";
+      const start = state.motionClipPage * MOTION_CLIPS_PER_PAGE;
+      const items = motion ? state.mediaItems.slice(start, start + MOTION_CLIPS_PER_PAGE) : state.mediaItems;
+      $("mediaMore").hidden = motion || !state.mediaHasMore;
+      $("motionClipPagination").hidden = !motion || (state.mediaItems.length <= MOTION_CLIPS_PER_PAGE && !state.mediaHasMore);
+      $("previousMotionClips").disabled = start === 0;
+      $("nextMotionClips").disabled = start + MOTION_CLIPS_PER_PAGE >= state.mediaItems.length && !state.mediaHasMore;
+      $("motionClipPage").textContent = `Page ${state.motionClipPage + 1}`;
 
-      list.innerHTML = state.mediaItems.map((item) => `
+      list.innerHTML = items.map((item) => `
         <div class="clip-item">
           <div class="clip-title">${escapeHtml(item.name)}${item.detection_title ? ` — ${escapeHtml(item.detection_title)}` : ''}</div>
           <div class="clip-meta">${escapeHtml(formatDateTime(item.modified))} · ${escapeHtml(formatBytes(item.size))}${state.activeMediaFolder === "clips" ? (item.archive_id ? " · Cloud archive" : " · On Pi") : ""}</div>
@@ -2057,7 +2070,11 @@ INDEX_HTML = r"""<!doctype html>
           </div>
           ${(item.evidence || []).length ? `<details class="evidence-details"><summary>Detection images (${item.evidence.length})</summary><div class="clip-actions">${item.evidence.map((frame, index) => `<a href="${escapeAttribute(frame.url)}" target="_blank" rel="noreferrer">Detection image ${index + 1}</a>`).join('')}</div></details>` : ''}
         </div>
-      `).join("");
+      `).join("") || '<div class="status">No saved media found.</div>';
+      list.scrollTop = 0;
+      if (state.archiveUnavailable) {
+        list.insertAdjacentHTML("afterbegin", '<div class="status">Cloud archive is temporarily unavailable; showing local media.</div>');
+      }
     }
 
     function mediaPreviewHtml(item) {
@@ -2762,13 +2779,21 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
 
-    async function loadMedia(folderKey = state.activeMediaFolder, page = 0) {
-      state.activeMediaFolder = folderKey;
+    let mediaRequest = 0;
+
+    async function loadMedia(folderKey = state.activeMediaFolder, page = 0, motionPage = 0) {
+      const request = ++mediaRequest;
+      $("refreshClipsButton").disabled = true;
       $('loadMoreMedia').disabled = true;
+      $("previousMotionClips").disabled = true;
+      $("nextMotionClips").disabled = true;
       try {
         const response = await fetch(`/api/media?folder=${encodeURIComponent(folderKey)}&page=${page}`);
         const data = await response.json();
+        if (request !== mediaRequest) return;
         if (!response.ok) throw new Error(data.error || response.statusText);
+        if (page > 0 && data.archive_unavailable) throw new Error("Cloud archive unavailable");
+        state.activeMediaFolder = folderKey;
         state.mediaFolders = data.folders || state.mediaFolders;
         state.mediaPage = page;
         const incoming = data.items || [];
@@ -2778,15 +2803,20 @@ INDEX_HTML = r"""<!doctype html>
           state.mediaItems.push(...incoming.filter(item => !seen.has(item.archive_id || item.url)));
         }
         state.mediaHasMore = Boolean(data.has_more);
-        $('mediaMore').hidden = !state.mediaHasMore;
+        state.archiveUnavailable = Boolean(data.archive_unavailable);
+        if (motionPage * MOTION_CLIPS_PER_PAGE < state.mediaItems.length || page === 0) {
+          state.motionClipPage = motionPage;
+        }
         renderMedia();
-        if (data.archive_unavailable) $("clipList").insertAdjacentHTML('afterbegin', '<div class="status">Cloud archive is temporarily unavailable; showing local media.</div>');
       } catch (_error) {
-        renderMediaTabs();
-        if (page === 0) $("clipList").innerHTML = `<div class="status">Could not load saved media.</div>`;
-        else $("clipList").insertAdjacentHTML('beforeend', '<div class="status">Could not load more media. Please try again.</div>');
+        if (request !== mediaRequest) return;
+        renderMedia();
+        $("clipList").insertAdjacentHTML("afterbegin", '<div class="status" role="status">Could not load saved media. Please try again.</div>');
       } finally {
-        $('loadMoreMedia').disabled = false;
+        if (request === mediaRequest) {
+          $("refreshClipsButton").disabled = false;
+          $('loadMoreMedia').disabled = false;
+        }
       }
     }
 
@@ -2840,6 +2870,19 @@ INDEX_HTML = r"""<!doctype html>
       }
     });
     $('loadMoreMedia').addEventListener('click', () => { if (state.mediaHasMore) loadMedia(state.activeMediaFolder, state.mediaPage + 1); });
+    $("previousMotionClips").addEventListener("click", () => {
+      state.motionClipPage -= 1;
+      renderMedia();
+    });
+    $("nextMotionClips").addEventListener("click", () => {
+      const nextPage = state.motionClipPage + 1;
+      if (nextPage * MOTION_CLIPS_PER_PAGE < state.mediaItems.length) {
+        state.motionClipPage = nextPage;
+        renderMedia();
+      } else if (state.mediaHasMore) {
+        loadMedia("clips", state.mediaPage + 1, nextPage);
+      }
+    });
     $("connectionOpen").addEventListener("click", () => { $("connectionMessage").textContent = ""; $("connectionDialog").showModal(); });
     $("connectionClose").addEventListener("click", () => $("connectionDialog").close());
     $("scanButton").addEventListener("click", scanStreams);
