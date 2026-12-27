@@ -4,6 +4,15 @@ Use 64-bit Raspberry Pi OS on a Pi 5 with 2 GB RAM. Install the app and its Pyth
 
 Configure the device's API URL, device ID and device token in `.env`. Set `OBJECT_DETECTION_ENABLED=true` and supply the models required by the configured detector. Set `WHATSAPP_OBJECT_ALERTS_ENABLED=true` only when recipients and the API are configured. Draw a person priority area on each camera that should send daytime person alerts. Overnight (23:00 to 05:00 South Africa time), the full camera view is the person priority area. Motion gates live full-frame inference. Camera exclusions suppress motion and detections whose box centers fall inside an excluded area. Detection is probabilistic; measure results separately for every camera and lighting condition.
 
+The web detector prefers YOLO26n NCNN at 960 pixels with CLAHE contrast enhancement and a 35% confidence threshold. Install the runtime with `.venv/bin/python -m pip install ncnn==1.0.20261020`. Copy the complete export to `models/yolo26n_ncnn_model`. The weights stay outside Git. To generate the export on a workstation with the project dependencies and `models/yolo26n.pt`, run
+
+```sh
+.venv/bin/python -m pip install ncnn==1.0.20261020 pnnx==20261020
+.venv/bin/python -c 'from ultralytics import YOLO; YOLO("models/yolo26n.pt").export(format="ncnn", half=True, imgsz=960, device="cpu")'
+```
+
+Restart the web service after copying the export. Check the log for `Live object detector loaded model=yolo26n_ncnn_model`. If the export files are absent and no override is set, the web app falls back to `models/yolo11n.pt`. An explicit `OBJECT_MODEL_PATH` takes precedence. Set it to `models/yolo11n.pt` to roll back. The replay runner lists YOLO26n NCNN separately from the PyTorch model.
+
 For the YOLO26s trial, install the NCNN package in the camera virtual environment, place the 960-pixel NCNN export under `models/yolo26s_ncnn_model`, and set `OBJECT_MODEL_PATH=models/yolo26s_ncnn_model`. To use a paired main stream for object detection while keeping substream motion monitoring, list the encrypted substream channels in `OBJECT_MAIN_STREAM_CHANNELS` (for example, `102` pairs with `101`).
 
 Select up to four cameras in the console and set sensitivity and exclusion areas individually. Selected cameras are stored privately under `~/.local/state/securitycamera/cameras.json` and restored after a process restart. The file contains camera credentials and must remain private to the Pi user. Stop a camera in the console if it should not restart. The web service template is `deploy/systemd/security-camera-web-user.service`; install it under `~/.config/systemd/user/`, enable lingering using `loginctl enable-linger`, and enable the service only after stopping any existing instance. Never run both the old headless detector and the web app for the same cameras.

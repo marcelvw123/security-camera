@@ -4,10 +4,11 @@ import subprocess
 
 
 MODEL_ROOT = Path(__file__).resolve().parent / 'models'
-DEFAULT_MODEL = 'yolo26s-ncnn'
+DEFAULT_MODEL = 'yolo26n-ncnn'
 # Label, weights, inference size, confidence cutoff, and optional CLAHE clip limit.
 REPLAY_MODELS = {
-    DEFAULT_MODEL: ('YOLO26s NCNN', 'yolo26s_ncnn_model', 960, .15, 3),
+    DEFAULT_MODEL: ('YOLO26n NCNN', 'yolo26n_ncnn_model', 960, .35, 3),
+    'yolo26s-ncnn': ('YOLO26s NCNN', 'yolo26s_ncnn_model', 960, .15, 3),
     'yolo26s': ('YOLO26s PyTorch', 'yolo26s.pt', 960, .15, 3),
     'yolo26n': ('YOLO26n', 'yolo26n.pt', 640, .30, 0),
     'yolo26m': ('YOLO26m', 'yolo26m.pt', 640, .25, 0),
@@ -25,14 +26,25 @@ REPLAY_MODELS = {
 }
 
 
+NCNN_PROFILES = {profile[1]: key for key, profile in REPLAY_MODELS.items() if key.endswith('-ncnn')}
+
+
+def model_available(path):
+    if path.name in NCNN_PROFILES:
+        return all((path / name).is_file() for name in ('metadata.yaml', 'model.ncnn.param', 'model.ncnn.bin'))
+    return path.is_file()
+
+
 def available_replay_models():
     return {key: profile for key, profile in REPLAY_MODELS.items()
-            if (MODEL_ROOT / profile[1]).exists()}
+            if model_available(MODEL_ROOT / profile[1])}
 
 
 def default_replay_model(models):
     if DEFAULT_MODEL in models:
         return DEFAULT_MODEL
+    if 'yolo26s-ncnn' in models:
+        return 'yolo26s-ncnn'
     return 'yolo11n' if 'yolo11n' in models else next(iter(models), None)
 
 
@@ -84,7 +96,7 @@ def predict_replay(model, frame, key=DEFAULT_MODEL):
 
 
 def predict_yolo26s_replay(model, frame):
-    return predict_replay(model, frame)
+    return predict_replay(model, frame, 'yolo26s-ncnn')
 
 
 def compare_objects(labels, predictions):

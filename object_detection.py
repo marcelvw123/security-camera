@@ -12,6 +12,19 @@ from pathlib import Path
 VEHICLES = {'car', 'motorcycle', 'bus', 'truck'}
 
 
+def live_model_path(root):
+    from replay_object_checks import DEFAULT_MODEL, REPLAY_MODELS, model_available
+
+    override = os.getenv('OBJECT_MODEL_PATH', '').strip()
+    if override:
+        return root / override
+    nano = root / 'models' / REPLAY_MODELS[DEFAULT_MODEL][1]
+    if model_available(nano):
+        return nano
+    logging.warning('YOLO26n NCNN export missing or incomplete, using YOLO11n')
+    return root / 'models' / 'yolo11n.pt'
+
+
 class ObjectGate:
     """Confirm people across samples."""
     def __init__(self, quiet_seconds=8):
@@ -184,14 +197,14 @@ class SharedObjectDetector:
             import torch
             from ultralytics import YOLO
             torch.set_num_threads(2)
-            is_yolo26s_ncnn = self.model_path.name == 'yolo26s_ncnn_model' and self.model_path.is_dir()
-            if not (self.model_path.is_file() or is_yolo26s_ncnn):
+            from replay_object_checks import NCNN_PROFILES, model_available
+            if not model_available(self.model_path):
                 raise FileNotFoundError('Object model file or NCNN export not found')
             from analyzed_frames import AnalyzedFrames
             archive = (AnalyzedFrames(Path.home() / 'SecurityCamera' / 'analyzed_frames')
                        if self.archive_frames else None)
             model = YOLO(str(self.model_path), task='detect')
-            model.live_yolo26s_trial = is_yolo26s_ncnn
+            model.live_ncnn_profile = NCNN_PROFILES.get(self.model_path.name)
             logging.info("Live object detector loaded model=%s", self.model_path.name)
             self.status = 'ready'
             while True:
@@ -236,9 +249,10 @@ class SharedObjectDetector:
 
 
 def predict_full_frame(model, frame):
-    if getattr(model, 'live_yolo26s_trial', False) is True:
-        from replay_object_checks import predict_yolo26s_replay
-        return predict_yolo26s_replay(model, frame)
+    profile = getattr(model, 'live_ncnn_profile', None)
+    if isinstance(profile, str):
+        from replay_object_checks import predict_replay
+        return predict_replay(model, frame, profile)
     scene = model.predict(frame, classes=[0, 2, 3, 5, 7], conf=.35,
                           imgsz=960, device='cpu', verbose=False)[0]
     return [{'label': model.names[int(cls)], 'box': [float(v) for v in box], 'confidence': float(conf)}

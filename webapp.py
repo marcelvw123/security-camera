@@ -158,9 +158,8 @@ MEDIA_FOLDERS = {
 load_dotenv()
 OBJECT_DETECTOR = None
 if os.getenv("OBJECT_DETECTION_ENABLED", "false").lower() in ("1", "true", "yes", "on"):
-    from object_detection import SharedObjectDetector
-    model_path = os.getenv('OBJECT_MODEL_PATH', 'models/yolo11n.pt').strip() or 'models/yolo11n.pt'
-    OBJECT_DETECTOR = SharedObjectDetector(Path(__file__).resolve().parent / model_path, interval=.5)
+    from object_detection import SharedObjectDetector, live_model_path
+    OBJECT_DETECTOR = SharedObjectDetector(live_model_path(Path(__file__).resolve().parent), interval=.5)
 
 
 @dataclass
