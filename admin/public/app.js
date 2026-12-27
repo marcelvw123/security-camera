@@ -10,7 +10,13 @@ const scenarioNames = {
  two_or_more_people:'Two or more people',
  object_detected:'Object detected (specific rule unavailable)'
 };
-function show(item){state.selected=item;renderItems();const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);panel.append(replayReview(item));}
+function show(item, row){
+ if(state.selected===item) return;
+ state.selected=item;
+ const previous=$('items').querySelector('.selected');
+ if(previous) previous.classList.remove('selected');
+ row.classList.add('selected');
+ const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected objects',Array.isArray(item.DetectedObjects) ? JSON.stringify(item.DetectedObjects) : null],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);panel.append(replayReview(item));}
 function replayReview(item) {
  const still = item.Kind === 'image';
  const source = item.Kind === 'alert' ? 'alert' : 'archive';
@@ -92,7 +98,40 @@ function replayReview(item) {
  });
  return section;
 }
-function renderItems(){const target=$('items');target.replaceChildren();if(!state.items.length){target.append(text('p','No media found for these filters.','note'));return;}for(const item of state.items){const button=document.createElement('button');button.className='item'+(state.selected?.Id===item.Id&&state.selected?.DeviceId===item.DeviceId?' selected':'');const top=document.createElement('div');top.className='item-top';const badges=document.createElement('span');badges.className='badges';badges.append(text('span',item.Kind,'badge'));if(item.HasAlert)badges.append(text('span','Alert','badge badge-alert'));top.append(text('strong',item.DeviceName||item.DeviceId),badges);button.append(top,text('p',date(item.CreatedAt)),text('p',item.Camera?`${item.Camera} · ${item.Filename}`:item.Filename));button.addEventListener('click',()=>show(item));target.append(button);}}
+function renderItems(){
+ const target=$('items');
+ target.replaceChildren();
+ if(!state.items.length){
+  target.append(text('p','No media found for these filters.','note'));
+  return;
+ }
+ for(const item of state.items){
+  const row=document.createElement('div');
+  row.className='item';
+  row.tabIndex=0;
+  row.setAttribute('role','button');
+  const top=document.createElement('div');
+  top.className='item-top';
+  const badges=document.createElement('span');
+  badges.className='badges';
+  badges.append(text('span',item.Kind,'badge'));
+  if(item.HasAlert) badges.append(text('span','Alert','badge badge-alert'));
+  top.append(text('strong',item.DeviceName||item.DeviceId),badges);
+  row.append(top,text('p',date(item.CreatedAt)),text('p',item.Camera?`${item.Camera} · ${item.Filename}`:item.Filename));
+  row.addEventListener('click',()=>{
+   const selection=window.getSelection();
+   if(selection && !selection.isCollapsed && selection.containsNode(row,true)) return;
+   show(item,row);
+  });
+  row.addEventListener('keydown',event=>{
+   if(event.key==='Enter'||event.key===' '){
+    event.preventDefault();
+    show(item,row);
+   }
+  });
+  target.append(row);
+ }
+}
 async function load(){const request=++state.request;$('status').textContent='Loading…';try{const params=new URLSearchParams({device:$('device').value,kind:$('kind').value,page:String(state.page),filename:$('filename').value.trim()});const data=await api('/api/media?'+params);if(request!==state.request)return;state.items=data.items;state.hasMore=data.hasMore;state.selected=null;$('viewer').replaceChildren();const empty=document.createElement('div');empty.className='empty';empty.append(text('span','▣','empty-icon'),text('h2','Select an item'),text('p','Choose a recording or image to review it here.'));$('viewer').append(empty);renderItems();$('page').textContent=`Page ${state.page}`;$('previous').disabled=state.page===1;$('next').disabled=!state.hasMore;$('status').textContent=`${data.items.length} shown`;}catch(e){if(request===state.request)$('status').textContent=e.message;}}
 async function init(){try{const homes=await api('/api/homes');for(const home of homes){const option=document.createElement('option');option.value=home.DeviceId;option.textContent=home.Name?`${home.Name} (${home.DeviceId})`:home.DeviceId;$('device').append(option);}await load();}catch(e){if(!$('application').classList.contains('hidden'))$('status').textContent=e.message;}}
 let filenameTimer;

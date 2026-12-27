@@ -28,7 +28,7 @@ class EncryptedCaptureTests(unittest.TestCase):
 
     def test_camera_option_is_private_and_survives_restore(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(webapp, 'APP_STATE', webapp.WebAppState()), patch.object(webapp, 'CAMERA_REGISTRY', webapp.CameraRegistry(Path(directory)/'registry.json')), patch.object(webapp.threading, 'Thread') as thread, patch.object(webapp, 'OBJECT_DETECTOR', None), patch.object(webapp.shutil, 'which', return_value='/usr/bin/node'), patch.object(webapp.Path, 'is_file', return_value=True):
-            webapp.start_camera({'stream':{'stream_id':'camera:2'}, 'hikvision_encrypted':True, 'hikvision_verification_code':'PRIVATE'})
+            webapp.start_camera({'stream':{'stream_id':'camera:2', 'rtsp_url':'rtsp://dvr/Streaming/Channels/202'}, 'hikvision_encrypted':True, 'hikvision_verification_code':'PRIVATE'})
             saved = webapp.CAMERA_REGISTRY.read()['camera:2']
             self.assertTrue(saved['hikvision_encrypted'])
             self.assertEqual(saved['hikvision_verification_code'], 'PRIVATE')

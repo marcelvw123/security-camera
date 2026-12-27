@@ -333,44 +333,60 @@ app.get('/api/media',async(req,res,next)=>{try {
    WHERE v.Status=N'uploaded' AND (@device=N'' OR v.DeviceId=@device)
     AND (@filename=N'' OR CHARINDEX(@filename,v.Filename)>0)
    ORDER BY v.CreatedAt DESC,v.ClipId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+  ), ranked_matches AS (
+   SELECT v.ClipId,m.DeviceId,m.MediaId,
+    ROW_NUMBER() OVER (PARTITION BY v.ClipId ORDER BY ABS(DATEDIFF_BIG(second,v.CreatedAt,m.CreatedAt)),m.MediaId) AS rn
+   FROM alert_page v
+   JOIN dbo.MediaArchive m ON m.DeviceId=v.DeviceId AND m.Filename=v.Filename
+   WHERE m.Kind=N'object' AND m.Status=N'verified'
   )
   SELECT v.ClipId AS Id,v.DeviceId,d.Name AS DeviceName,v.Filename,v.Camera,v.ContentType,v.CreatedAt,
-   v.Detected AS Summary,v.Scenario AS Scenario,matched.AlertEvents,
+   v.Detected AS Summary,v.Scenario AS Scenario,
+   JSON_QUERY(CASE WHEN ISJSON(a.MetadataJson)=1 THEN a.MetadataJson END,'$.detections.alert_events') AS AlertEvents,
    CAST(NULL AS nvarchar(20)) AS Review,N'alert' AS Kind
   FROM alert_page v
   JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
-  OUTER APPLY (
-   SELECT TOP 1 JSON_QUERY(CASE WHEN ISJSON(m.MetadataJson)=1 THEN m.MetadataJson END,'$.detections.alert_events') AS AlertEvents
-   FROM dbo.MediaArchive m
-   WHERE m.DeviceId=v.DeviceId AND m.Filename=v.Filename AND m.Kind=N'object'
-    AND m.Status=N'verified' AND ISJSON(m.MetadataJson)=1
-   ORDER BY ABS(DATEDIFF_BIG(second,v.CreatedAt,m.CreatedAt)),m.MediaId
-  ) matched
-  ORDER BY v.CreatedAt DESC,v.ClipId DESC`;
+  LEFT JOIN ranked_matches matched ON matched.ClipId=v.ClipId AND matched.rn=1
+  LEFT JOIN dbo.MediaArchive a ON a.DeviceId=matched.DeviceId AND a.MediaId=matched.MediaId
+  ORDER BY v.CreatedAt DESC,v.ClipId DESC OPTION (RECOMPILE)`;
  else {
   request.input('kind',sql.NVarChar(20),kind);
   query=`
+   -- Each device can contribute at most offset + take rows to the global page.
    WITH archive_page AS (
-    SELECT m.MediaId,m.DeviceId,d.Name AS DeviceName,m.Filename,m.ContentType,m.CreatedAt,m.Review,m.Kind
-    FROM dbo.MediaArchive m JOIN dbo.Devices d ON d.DeviceId=m.DeviceId
-    WHERE m.Status=N'verified' AND (@device=N'' OR m.DeviceId=@device)
-     AND (@kind=N'all' OR m.Kind=@kind)
-     AND (@filename=N'' OR CHARINDEX(@filename,m.Filename)>0)
-    ORDER BY m.CreatedAt DESC,m.MediaId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+    SELECT d.DeviceId,d.Name AS DeviceName,recent.MediaId,recent.CreatedAt
+    FROM dbo.Devices d
+    CROSS APPLY (
+     SELECT TOP (@offset + @take) a.MediaId,a.CreatedAt
+     FROM dbo.MediaArchive a
+     WHERE a.DeviceId=d.DeviceId AND a.Status=N'verified'
+      AND (@kind=N'all' OR a.Kind=@kind)
+      AND (@filename=N'' OR CHARINDEX(@filename,a.Filename)>0)
+     ORDER BY a.CreatedAt DESC,a.MediaId DESC
+    ) recent
+    WHERE @device=N'' OR d.DeviceId=@device
+    ORDER BY recent.CreatedAt DESC,recent.MediaId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
    )
-   SELECT CONVERT(nvarchar(36),m.MediaId) AS Id,m.DeviceId,m.DeviceName,m.Filename,m.ContentType,
+   SELECT CONVERT(nvarchar(36),m.MediaId) AS Id,m.DeviceId,p.DeviceName,m.Filename,m.ContentType,
     m.CreatedAt,m.Review,m.Kind,CAST(NULL AS nvarchar(255)) AS Camera,
-    CAST(NULL AS nvarchar(1000)) AS Summary,CAST(NULL AS nvarchar(max)) AS MetadataJson,
+    CAST(NULL AS nvarchar(1000)) AS Summary,CASE WHEN m.Kind=N'object' THEN
+     JSON_QUERY(CASE WHEN ISJSON(m.MetadataJson)=1 THEN m.MetadataJson END,'$.detections.objects')
+    END AS DetectedObjects,
     CAST(CASE WHEN m.Kind IN (N'motion',N'object') AND EXISTS (
      SELECT 1 FROM dbo.VideoClips v
      WHERE v.DeviceId=m.DeviceId AND v.Filename=m.Filename AND v.Status=N'uploaded'
       AND NULLIF(TRIM(v.Scenario),N'') IS NOT NULL AND TRIM(v.Scenario)<>N'no_scenario_detected'
     ) THEN 1 ELSE 0 END AS bit) AS HasAlert
-   FROM archive_page m
-   ORDER BY m.CreatedAt DESC,m.MediaId DESC`;
+   FROM archive_page p
+   JOIN dbo.MediaArchive m ON m.DeviceId=p.DeviceId AND m.MediaId=p.MediaId
+   ORDER BY m.CreatedAt DESC,m.MediaId DESC OPTION (RECOMPILE)`;
  }
  const rows=(await request.query(query)).recordset;
  const items=rows.slice(0,30).map(({AlertEvents,...row})=>{
+  if (row.Kind==='object') {
+   const objects=JSON.parse(row.DetectedObjects || 'null');
+   return {...row,DetectedObjects:Array.isArray(objects) ? objects : null};
+  }
   if (row.Kind!=='alert') return row;
   const events=JSON.parse(AlertEvents || 'null');
   const scenarios=Array.isArray(events) ? events.map(event=>event?.scenario).filter(s=>typeof s==='string' && s) : [];

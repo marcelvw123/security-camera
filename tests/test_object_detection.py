@@ -81,7 +81,7 @@ class ObjectClipTests(unittest.TestCase):
             save.assert_not_called()
             self.assertIsNone(recorder.writer)
 
-    def test_late_car_result_starts_clip_with_original_detection_image(self):
+    def test_car_result_after_15_seconds_starts_clip_with_original_detection_image(self):
         import cv2
         from motion_clip_metadata import load_metadata
 
@@ -94,7 +94,10 @@ class ObjectClipTests(unittest.TestCase):
             writer.return_value.path = Path(directory) / 'clip.mp4'
             recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(),
                                           MagicMock(), MagicMock(), min_free_bytes=0)
-            checks = recorder.observe(current, 2, motion_active=False)
+            checks = recorder.observe(current, 16, motion_active=False)
+            self.assertEqual(len(checks), 1)
+            self.assertEqual(checks[0][0], 1)
+            writer.assert_called_once()
             metadata = load_metadata(writer.return_value.path)
             self.assertEqual(metadata['objects'], ['car'])
             self.assertNotIn('evidence_unavailable', metadata)
@@ -102,6 +105,16 @@ class ObjectClipTests(unittest.TestCase):
             saved = cv2.imread(str(Path(directory) / 'detection_frames' / checks[0][2]))
             self.assertLess(int(saved[95, 95, 0]), 10)  # Original sample, not the live frame.
             self.assertGreater(int(saved[30, 20, 1]), 100)  # Annotated box.
+
+    def test_future_result_is_ignored(self):
+        detector = MagicMock()
+        frame = np.zeros((100, 100, 3), np.uint8)
+        detector.take.return_value = (12, 100, [detection('car', 10)], frame, {'full_frame_ran': True})
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(), MagicMock(),
+                                          MagicMock(), min_free_bytes=0)
+            self.assertEqual(recorder.observe(frame, 10, motion_active=False), [])
+            self.assertIsNone(recorder.writer)
 
     def test_evidence_is_saved_as_an_annotated_source_frame(self):
         import cv2

@@ -31,6 +31,7 @@ from app_config import load_dotenv
 from camera_discovery import DiscoveredStream
 import web_discovery
 from camera_registry import CameraRegistry
+from main_stream_frames import MainStreamFrames, paired_main_stream
 from archive_client import archive_request, list_archive
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
 from network_guess import likely_dvr_ip
@@ -172,6 +173,9 @@ class WorkerState:
     sensitivity: int = 5
     motion_algorithm: str = "difference"
     motion_record_interval_seconds: int = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
+    direct_main_stream: bool = False
+    main_stream_supported: bool = False
+    use_main_stream: bool = False
     last_motion_record_start: float | None = None
     status: str = "starting"
     object_recording: bool = False
@@ -252,6 +256,8 @@ class WebAppState:
                     "kind": worker.kind,
                     "sensitivity": worker.sensitivity,
                     "motion_algorithm": worker.motion_algorithm,
+                    "direct_main_stream": worker.direct_main_stream,
+                    "use_main_stream": worker.use_main_stream if worker.main_stream_supported else None,
                     "motion_record_interval_seconds": worker.motion_record_interval_seconds,
                     "motion_cooldown_remaining_seconds": worker.motion_cooldown_remaining(),
                     "status": worker.status,
@@ -388,32 +394,33 @@ def preview_frame_callback(worker):
     return callback
 
 
+def camera_stream_url(stream, settings):
+    if stream.rtsp_url:
+        return stream.rtsp_url
+    if stream.rtsp_path_template:
+        settings = dict(settings, rtsp_path_template=stream.rtsp_path_template)
+    return build_rtsp_url(settings, channel=stream.channel)
+
+
 def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None, motion_algorithm="difference", verification_code=None):
     sampler = None
     try:
-        if stream.rtsp_url:
-            stream_url = stream.rtsp_url
-            logging.info("Starting browser stream with direct RTSP URL: label=%s", worker.label)
-        else:
-            stream_settings = dict(settings)
-            if stream.rtsp_path_template:
-                stream_settings["rtsp_path_template"] = stream.rtsp_path_template
-            stream_url = build_rtsp_url(stream_settings, channel=stream.channel)
-            logging.info(
-                "Starting browser stream from settings: label=%s template=%s channel=%s",
-                worker.label,
-                stream_settings.get("rtsp_path_template"),
-                stream.channel,
-            )
+        stream_url = camera_stream_url(stream, settings)
+        main_url = paired_main_stream(stream_url) if worker.main_stream_supported else None
 
-        if OBJECT_DETECTOR is not None and verification_code:
-            from main_stream_frames import MainStreamFrames, paired_main_stream
-            selected = {value.strip() for value in os.getenv("OBJECT_MAIN_STREAM_CHANNELS", "").split(",")}
-            main_url = paired_main_stream(stream_url, selected)
-            if main_url:
-                from hikvision_capture import HikvisionCapture
-                sampler = MainStreamFrames(
-                    lambda: HikvisionCapture(main_url, verification_code, sample_fps=2), worker.label)
+        def current_main_stream():
+            # Only the capture thread owns the sampler. Web requests change the preference.
+            nonlocal sampler
+            if worker.use_main_stream and main_url:
+                if sampler is None:
+                    from hikvision_capture import HikvisionCapture
+                    sampler = MainStreamFrames(
+                        lambda: HikvisionCapture(main_url, verification_code, sample_fps=2), worker.label)
+            elif sampler is not None:
+                sampler.stop()
+                sampler = None
+            return sampler
+
         worker.status = "running"
         run_detection(
             stream_url,
@@ -435,7 +442,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
             motion_recording_started=worker.note_motion_recording,
-            object_main_stream=sampler,
+            object_main_stream_provider=current_main_stream if main_url else None,
             capture_factory=(lambda url: __import__("hikvision_capture").HikvisionCapture(url, verification_code)) if verification_code else None,
         )
     except Exception as exc:
@@ -467,6 +474,23 @@ def start_camera(payload, restore=False):
         node = os.environ.get('HIKVISION_NODE_BINARY') or shutil.which('node') or shutil.which('nodejs') or str(Path.home() / '.local/share/securitycamera/node/bin/node')
         if not Path(node).is_file():
             raise ValueError("Encrypted Hikvision cameras require Node.js on the Pi.")
+    use_main_stream = payload.get("use_main_stream", False)
+    if not isinstance(use_main_stream, bool):
+        raise ValueError("Invalid main stream option.")
+    migrate = restore and "use_main_stream" not in payload
+    supported = direct_main = False
+    if encrypted:
+        try:
+            url = camera_stream_url(stream, settings)
+            supported = paired_main_stream(url) is not None
+            direct_main = bool(re.fullmatch(r"/Streaming/Channels/[1-9]\d*01", urlparse(url).path, re.I))
+            if migrate:
+                legacy = {v.strip() for v in os.getenv("OBJECT_MAIN_STREAM_CHANNELS", "").split(",")}
+                use_main_stream = paired_main_stream(url, legacy) is not None
+        except (KeyError, ValueError):
+            raise ValueError("Invalid Hikvision stream settings.") from None
+    if use_main_stream and not supported:
+        raise ValueError("Choose an encrypted Hikvision substream ending in 02 for main stream detection.")
     sensitivity = parse_sensitivity(payload.get("sensitivity"))
     saved_interval = load_motion_record_intervals().get(stream.stream_id)
     record_interval = parse_motion_record_interval(saved_interval if saved_interval is not None else payload.get("motion_record_interval_seconds"))
@@ -480,6 +504,7 @@ def start_camera(payload, restore=False):
     instant_areas = load_exclusion_map(INSTANT_HUMAN_FILE).get(stream.stream_id, [])
     worker = WorkerState(source_id=stream.stream_id, label=stream.label, stop_event=threading.Event(),
                          thread=None, kind="camera", sensitivity=sensitivity, motion_algorithm=algorithm,
+                         direct_main_stream=direct_main, main_stream_supported=supported, use_main_stream=use_main_stream,
                          motion_record_interval_seconds=record_interval, excluded_areas=exclusions,
                          instant_human_areas=instant_areas)
     worker.thread = threading.Thread(target=run_camera_worker,
@@ -491,11 +516,13 @@ def start_camera(payload, restore=False):
             raise ValueError("Camera no longer selected")
         if APP_STATE.get_worker(stream.stream_id):
             raise ValueError("Camera is already running")
-        if not restore:
+        if migrate:
+            CAMERA_REGISTRY.put(stream.stream_id, dict(payload, use_main_stream=use_main_stream))
+        elif not restore:
             CAMERA_REGISTRY.put(stream.stream_id, {"stream": stream_to_json(stream), "settings": settings,
                 "sensitivity": sensitivity, "motion_algorithm": algorithm,
                 "motion_record_interval_seconds": record_interval, "hikvision_encrypted": encrypted,
-                "hikvision_verification_code": verification_code})
+                "use_main_stream": use_main_stream, "hikvision_verification_code": verification_code})
         APP_STATE.add_worker(worker)
         try:
             worker.thread.start()
@@ -917,6 +944,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_stream_start()
         if parsed.path == "/api/stream/stop":
             return self.handle_stream_stop()
+        if parsed.path == "/api/stream/main-stream":
+            return self.handle_main_stream()
         if parsed.path == "/api/stream/recording-interval":
             return self.handle_recording_interval()
         if parsed.path == "/api/stream/instant-human-area":
@@ -1056,6 +1085,26 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             logging.exception("Could not persist camera selection")
             return self.send_json({"error": "Could not save camera selection."}, HTTPStatus.INTERNAL_SERVER_ERROR)
         self.send_json({"worker": {"source_id": worker.source_id, "label": worker.label}})
+
+    def handle_main_stream(self):
+        payload = self.read_json()
+        source_id = str(payload.get("source_id", "")).strip()
+        enabled = payload.get("use_main_stream")
+        if not isinstance(enabled, bool):
+            return self.send_json({"error": "Invalid main stream option."}, HTTPStatus.BAD_REQUEST)
+        try:
+            with APP_STATE.lock:
+                worker = APP_STATE.get_worker(source_id)
+                selected = CAMERA_REGISTRY.read().get(source_id)
+                if worker is None or selected is None:
+                    return self.send_json({"error": "Camera is not running."}, HTTPStatus.NOT_FOUND)
+                if not worker.main_stream_supported:
+                    return self.send_json({"error": "No paired main stream."}, HTTPStatus.BAD_REQUEST)
+                CAMERA_REGISTRY.put(source_id, dict(selected, use_main_stream=enabled))
+                worker.use_main_stream = enabled
+        except (OSError, ValueError):
+            return self.send_json({"error": "Could not save camera settings."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        return self.send_json({"use_main_stream": enabled})
 
     def handle_recording_interval(self):
         payload = self.read_json()
@@ -1467,7 +1516,7 @@ INDEX_HTML = r"""<!doctype html>
     .stream-controls .encryption-option { grid-column: 1 / -1; display:flex; align-items:center; gap:6px; margin:0; font-size:12px; }
     .stream-controls .encryption-option input { min-height:0; width:auto; }
     .stream-controls input[type="password"] { grid-column:1 / -1; min-width:0; }
-    .stream-controls input[hidden], .preview-badge[hidden] { display:none; }
+    .stream-controls label[hidden], .stream-controls input[hidden], .preview-badge[hidden] { display:none; }
     .stream-title {
       font-weight: 650;
       font-size: 13px;
@@ -1867,6 +1916,7 @@ INDEX_HTML = r"""<!doctype html>
       sensitivities: {},
       algorithms: {},
       encryption: {},
+      mainStreams: {},
       previews: new Map(),
       mediaItems: [],
       mediaPage: 0,
@@ -1900,7 +1950,8 @@ INDEX_HTML = r"""<!doctype html>
         streams: state.streams,
         sensitivities: state.sensitivities,
         algorithms: state.algorithms,
-        encryption: state.encryption
+        encryption: state.encryption,
+        mainStreams: state.mainStreams
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     }
@@ -1946,6 +1997,10 @@ INDEX_HTML = r"""<!doctype html>
               </select>
               <label class="encryption-option"><input id="encrypted-${index}" type="checkbox" data-encryption-id="${escapeAttribute(stream.stream_id)}" ${state.encryption[stream.stream_id] ? 'checked' : ''}> Hikvision encrypted (H.264)</label>
               <input id="verification-${index}" type="password" autocomplete="off" placeholder="Verification code" aria-label="Hikvision verification code" ${state.encryption[stream.stream_id] ? '' : 'hidden'}>
+              ${/^[1-9]\d*01$/.test(stream.channel) ? '<span class="stream-meta">Already using the main stream</span>' : `<label class="encryption-option" data-main-option ${state.encryption[stream.stream_id] ? '' : 'hidden'}>
+                <input id="main-${index}" type="checkbox" data-main-id="${escapeAttribute(stream.stream_id)}" ${state.mainStreams[stream.stream_id] ? 'checked' : ''}>
+                Use main stream for object detection and images (substreams ending in 02)
+              </label>`}
               <button data-start-index="${index}">Start</button>
             </div>
           </div>
@@ -1953,7 +2008,7 @@ INDEX_HTML = r"""<!doctype html>
       `).join("");
     }
 
-    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = [], motionCooldownRemaining = 0) {
+    function addPreview(sourceId, label, previewEnabled = true, excludedAreas = [], recording = false, status = "", objectRecording = false, objectStatus = "disabled", sensitivity = null, objectProcessing = false, detectedObjects = [], motionRecordInterval = 120, instantHumanAreas = [], motionCooldownRemaining = 0, useMainStream = null, directMainStream = false) {
       const motionCooldownUntil = performance.now() + motionCooldownRemaining * 1000;
       const existing = state.previews.get(sourceId);
       if (existing) {
@@ -1970,8 +2025,10 @@ INDEX_HTML = r"""<!doctype html>
         existing.detectedObjects = detectedObjects;
         existing.motionRecordInterval = motionRecordInterval;
         existing.motionCooldownUntil = motionCooldownUntil;
+        existing.useMainStream = useMainStream;
+        existing.directMainStream = directMainStream;
       } else {
-        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas, motionCooldownUntil });
+        state.previews.set(sourceId, { sourceId, label, previewEnabled, excludedAreas, recording, status, objectRecording, objectStatus, sensitivity, objectProcessing, detectedObjects, motionRecordInterval, instantHumanAreas, motionCooldownUntil, useMainStream, directMainStream });
       }
       renderPreviews();
     }
@@ -2012,11 +2069,13 @@ INDEX_HTML = r"""<!doctype html>
               ${preview.previewEnabled ? `<button class="secondary" data-zone-id="${encodeURIComponent(preview.sourceId)}">Excluded areas</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Person priority areas (${preview.instantHumanAreas.length})</button>` : ""}
               <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
+              ${preview.useMainStream == null ? "" : `<button class="secondary" data-main-toggle="${encodeURIComponent(preview.sourceId)}" aria-pressed="${preview.useMainStream}" title="Prefer the main stream for object detection and saved images. Motion stays on the substream.">Main stream for detection: ${preview.useMainStream ? 'On' : 'Off'}</button>`}
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
           </div>
           <div class="preview-statuses">
             <span class="preview-badge recording-indicator ${preview.recording ? "active" : ""}" role="status">${preview.recording ? "Motion: recording" : (preview.status && preview.status.toLowerCase().includes("paused") ? escapeHtml(preview.status) : "Motion: idle")}</span>
+            ${preview.directMainStream ? '<span class="preview-badge">Main stream (direct)</span>' : ''}
             <span class="preview-badge" data-motion-cooldown-id="${encodeURIComponent(preview.sourceId)}" hidden></span>
             <span class="preview-badge">Sensitivity ${preview.sensitivity == null ? "starting" : `${escapeHtml(String(preview.sensitivity))}/10`}</span>
             <span class="preview-badge recording-indicator ${preview.objectRecording ? "active" : ""}" role="status">${preview.objectRecording ? "Object: recording" : (preview.objectStatus === "ready" ? "Object: idle" : `Object detection: ${escapeHtml(preview.objectStatus)}`)}</span>
@@ -2161,6 +2220,7 @@ INDEX_HTML = r"""<!doctype html>
       state.sensitivities = saved.sensitivities || {};
       state.algorithms = saved.algorithms || {};
       state.encryption = saved.encryption || {};
+      state.mainStreams = saved.mainStreams || {};
       renderStreams();
       renderPreviews();
       await pollWorkers();
@@ -2252,6 +2312,7 @@ INDEX_HTML = r"""<!doctype html>
           sensitivity,
           motion_algorithm: state.algorithms[stream.stream_id],
           hikvision_encrypted: encrypted,
+          use_main_stream: encrypted && Boolean($(`main-${index}`)?.checked),
           hikvision_verification_code: encrypted ? verificationCode : null
         });
         $(`verification-${index}`).value = "";
@@ -2536,6 +2597,26 @@ INDEX_HTML = r"""<!doctype html>
       finally { $('motionIntervalSave').disabled = false; }
     });
 
+    async function toggleMainStream(button) {
+      const sourceId = decodeURIComponent(button.dataset.mainToggle);
+      const enabled = button.getAttribute('aria-pressed') !== 'true';
+      button.disabled = true;
+      try {
+        const data = await jsonFetch('/api/stream/main-stream', {source_id: sourceId, use_main_stream: enabled});
+        const preview = state.previews.get(sourceId);
+        if (preview) preview.useMainStream = data.use_main_stream;
+        state.mainStreams[sourceId] = data.use_main_stream;
+        for (const input of document.querySelectorAll('[data-main-id]')) {
+          if (input.dataset.mainId === sourceId) input.checked = data.use_main_stream;
+        }
+        renderPreviews();
+        saveState();
+      } catch (error) {
+        button.disabled = false;
+        window.alert(error.message);
+      }
+    }
+
     async function stopSource(sourceId) {
       await jsonFetch("/api/stream/stop", { source_id: sourceId });
       removePreview(sourceId);
@@ -2633,7 +2714,7 @@ INDEX_HTML = r"""<!doctype html>
           cameraSelect.dataset.options = JSON.stringify(cameraOptions);
         }
         for (const worker of data.workers) {
-          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || [], worker.motion_cooldown_remaining_seconds);
+          addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || [], worker.motion_cooldown_remaining_seconds, worker.use_main_stream, worker.direct_main_stream);
         }
         for (const sourceId of Array.from(state.previews.keys())) {
           if (!activeIds.has(sourceId)) state.previews.delete(sourceId);
@@ -2928,11 +3009,14 @@ INDEX_HTML = r"""<!doctype html>
     });
     document.addEventListener("change", (event) => {
       if (event.target.dataset.algorithmId) state.algorithms[event.target.dataset.algorithmId] = event.target.value;
+      if (event.target.dataset.mainId) state.mainStreams[event.target.dataset.mainId] = event.target.checked;
       if (event.target.dataset.encryptionId) {
         state.encryption[event.target.dataset.encryptionId] = event.target.checked;
         const row = event.target.closest('.stream-item');
         const code = row.querySelector('input[type=password]');
         code.hidden = !event.target.checked;
+        const mainOption = row.querySelector('[data-main-option]');
+        if (mainOption) mainOption.hidden = !event.target.checked;
         if (!event.target.checked) code.value = '';
       }
       if (event.target.matches("input, select")) saveState();
@@ -2946,6 +3030,7 @@ INDEX_HTML = r"""<!doctype html>
       const zoneId = event.target.dataset.zoneId;
       const instantZoneId = event.target.dataset.instantZoneId;
       const intervalId = event.target.dataset.motionIntervalId;
+      if (event.target.dataset.mainToggle !== undefined) toggleMainStream(event.target);
       if (startIndex !== undefined) startStream(Number(startIndex));
       if (stopId !== undefined) stopSource(decodeURIComponent(stopId));
       if (previewId !== undefined) setPreviewEnabled(decodeURIComponent(previewId), previewEnabled === "1");

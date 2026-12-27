@@ -7,10 +7,10 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 
-def paired_main_stream(rtsp_url, selected_channels):
+def paired_main_stream(rtsp_url, selected_channels=None):
     parsed = urlsplit(rtsp_url)
     match = re.fullmatch(r'(/Streaming/Channels/)([1-9]\d*02)', parsed.path, re.IGNORECASE)
-    if not match or match[2] not in selected_channels:
+    if not match or (selected_channels is not None and match[2] not in selected_channels):
         return None
     return urlunsplit(parsed._replace(path=match[1] + match[2][:-2] + '01'))
 

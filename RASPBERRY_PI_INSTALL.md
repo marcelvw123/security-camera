@@ -13,7 +13,11 @@ The web detector prefers YOLO26n NCNN at 960 pixels with CLAHE contrast enhancem
 
 Restart the web service after copying the export. Check the log for `Live object detector loaded model=yolo26n_ncnn_model`. If the export files are absent and no override is set, the web app falls back to `models/yolo11n.pt`. An explicit `OBJECT_MODEL_PATH` takes precedence. Set it to `models/yolo11n.pt` to roll back. The replay runner lists YOLO26n NCNN separately from the PyTorch model.
 
-For the YOLO26s trial, install the NCNN package in the camera virtual environment, place the 960-pixel NCNN export under `models/yolo26s_ncnn_model`, and set `OBJECT_MODEL_PATH=models/yolo26s_ncnn_model`. To use a paired main stream for object detection while keeping substream motion monitoring, list the encrypted substream channels in `OBJECT_MAIN_STREAM_CHANNELS` (for example, `102` pairs with `101`).
+For the YOLO26s trial, install the NCNN package in the camera virtual environment, place the 960-pixel NCNN export under `models/yolo26s_ncnn_model`, and set `OBJECT_MODEL_PATH=models/yolo26s_ncnn_model`.
+
+For an encrypted Hikvision H.264 substream, select **Use main stream for object detection and images** during setup or toggle **Main stream for detection** on its live preview. New cameras default to off. The Pi saves each choice with the selected camera and applies changes without restarting recording. Motion monitoring and video clips stay on the substream. With object detection enabled, the Pi samples the paired main stream (for example, 101 for 102) at 2 FPS and falls back to substream images when fresh samples are unavailable.
+
+On the first restore after upgrading, previously selected cameras import their old `OBJECT_MAIN_STREAM_CHANNELS` preference. Once restored, you can remove that line from `.env`.
 
 Select up to four cameras in the console and set sensitivity and exclusion areas individually. Selected cameras are stored privately under `~/.local/state/securitycamera/cameras.json` and restored after a process restart. The file contains camera credentials and must remain private to the Pi user. Stop a camera in the console if it should not restart. The web service template is `deploy/systemd/security-camera-web-user.service`; install it under `~/.config/systemd/user/`, enable lingering using `loginctl enable-linger`, and enable the service only after stopping any existing instance. Never run both the old headless detector and the web app for the same cameras.
 

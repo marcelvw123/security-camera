@@ -425,7 +425,7 @@ class ObjectClipRecorder:
         result = self.detector.take(self.camera)
         found = []
         checked = []
-        if result is not None and 0 <= now - result[0] <= 8:
+        if result is not None and result[0] <= now:
             timestamp, _width, detections = result[:3]
             captured = result[3] if len(result) > 3 else None
             crop_result = result[4] if len(result) > 4 else None

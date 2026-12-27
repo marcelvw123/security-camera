@@ -1083,7 +1083,7 @@ def run_detection(
     motion_record_interval_provider=None,
     capture_factory=None,
     instant_human_areas_provider=None,
-    object_main_stream=None,
+    object_main_stream_provider=None,
     motion_recording_started=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
@@ -1583,6 +1583,7 @@ def run_detection(
                                        if instant_human_areas_provider else {})
                     if exclusions and not replay:
                         instant_options["excluded_areas"] = exclusions
+                    object_main_stream = object_main_stream_provider() if object_main_stream_provider else None
                     if object_main_stream is not None:
                         if motion_detected:
                             sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
