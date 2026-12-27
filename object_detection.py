@@ -194,18 +194,10 @@ class SharedObjectDetector:
 
     def _run(self):
         try:
-            import torch
-            from ultralytics import YOLO
-            torch.set_num_threads(2)
-            from replay_object_checks import NCNN_PROFILES, model_available
-            if not model_available(self.model_path):
-                raise FileNotFoundError('Object model file or NCNN export not found')
+            model = load_live_model(self.model_path)
             from analyzed_frames import AnalyzedFrames
             archive = (AnalyzedFrames(Path.home() / 'SecurityCamera' / 'analyzed_frames')
                        if self.archive_frames else None)
-            model = YOLO(str(self.model_path), task='detect')
-            model.live_ncnn_profile = NCNN_PROFILES.get(self.model_path.name)
-            logging.info("Live object detector loaded model=%s", self.model_path.name)
             self.status = 'ready'
             while True:
                 with self.condition:
@@ -248,7 +240,53 @@ class SharedObjectDetector:
                 self.pending.clear()
 
 
+class Arm960:
+    def __init__(self, path):
+        import cv2
+        import numpy as np
+        from arm_yolo26n import DetectorConfig, Yolo26Detector
+
+        self.contrast = cv2.createCLAHE(clipLimit=3, tileGridSize=(8, 8))
+        self.detector = Yolo26Detector(model=path, config=DetectorConfig(confidence=.35, multi_label=False))
+        self.predict(np.zeros((960, 960, 3), dtype=np.uint8))
+
+    def predict(self, frame):
+        import cv2
+        from replay_object_checks import merge_vehicle_predictions
+
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = self.contrast.apply(lab[:, :, 0])
+        result = self.detector.detect(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), pixel_format='BGR')
+        return merge_vehicle_predictions([
+            {'label': d.class_name, 'box': list(map(float, d.box)), 'confidence': float(d.confidence)}
+            for d in result.detections if d.class_name in VEHICLES or d.class_name == 'person'
+        ])
+
+
+def load_live_model(path):
+    arm = path.parent / 'yolo26n_arm_960'
+    if path.name == 'yolo26n_ncnn_model' and arm.is_dir() and not os.getenv('OBJECT_MODEL_PATH', '').strip():
+        try:
+            model = Arm960(arm)
+            logging.info('Live object detector loaded Arm 960 model=%s', arm.name)
+            return model
+        except Exception:
+            logging.exception('Arm 960 startup failed, falling back to NCNN')
+    import torch
+    from ultralytics import YOLO
+    torch.set_num_threads(2)
+    from replay_object_checks import NCNN_PROFILES, model_available
+    if not model_available(path):
+        raise FileNotFoundError('Object model file or NCNN export not found')
+    model = YOLO(str(path), task='detect')
+    model.live_ncnn_profile = NCNN_PROFILES.get(path.name)
+    logging.info("Live object detector loaded model=%s", path.name)
+    return model
+
+
 def predict_full_frame(model, frame):
+    if isinstance(model, Arm960):
+        return model.predict(frame)
     profile = getattr(model, 'live_ncnn_profile', None)
     if isinstance(profile, str):
         from replay_object_checks import predict_replay
