@@ -198,7 +198,33 @@ class MotionCaptureTests(unittest.TestCase):
         with patch.object(core, 'FrameDifferenceMotion') as difference:
             core.run_detection('rtsp://test', 'camera', set(), lambda: True,
                                motion_sensitivity=1, motion_algorithm='difference')
-        self.assertEqual(difference.call_args.kwargs['pixel_threshold'], 20)
+        self.assertEqual(difference.return_value.pixel_threshold, 20)
+
+
+    def test_sensitivity_changes_without_resetting_motion(self):
+        cap = MagicMock()
+        cap.get.return_value = 10
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        cap.read.return_value = (True, frame)
+        detector = core.FrameDifferenceMotion()
+        observed = []
+        original = detector.observe
+
+        def observe(image, now):
+            observed.append((detector.min_area, detector.pixel_threshold, detector.previous is not None))
+            return original(image, now)
+
+        with patch.object(core, 'open_rtsp_capture', return_value=cap), \
+             patch.object(core, 'FrameDifferenceMotion', return_value=detector) as factory, \
+             patch.object(detector, 'observe', side_effect=observe), \
+             patch.object(core, 'DETECTION_INTERVAL_SECONDS', 0), \
+             patch.object(core, 'detect_motion', return_value=[]) as detect:
+            core.run_detection('rtsp://test', 'camera', set(), lambda: len(observed) >= 3,
+                               motion_algorithm='difference', motion_sensitivity=5,
+                               motion_sensitivity_provider=iter([5, 7, 1]).__next__)
+        factory.assert_called_once()
+        self.assertEqual(observed, [(200, 15, False), (142, 15, True), (1000, 20, True)])
+        self.assertEqual([call.args[2].level for call in detect.call_args_list], [5, 7, 1])
 
 
 if __name__ == '__main__':

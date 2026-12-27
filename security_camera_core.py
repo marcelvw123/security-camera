@@ -242,6 +242,11 @@ def log_trigger_step(trigger_id, step, message, *args):
         logging.info("%s %s", step, message)
 
 
+def configure_difference(detector, level):
+    detector.pixel_threshold = 20 if level == 1 else 15
+    detector.min_area = 1000 // level
+
+
 def motion_sensitivity_config(level=None):
     level = int(level or 5)
     level = max(1, min(level, 10))
@@ -1085,6 +1090,7 @@ def run_detection(
     instant_human_areas_provider=None,
     object_main_stream_provider=None,
     motion_recording_started=None,
+    motion_sensitivity_provider=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1093,8 +1099,9 @@ def run_detection(
     algorithm = motion_algorithm or MOTION_ALGORITHM
     if algorithm not in ('background', 'difference'):
         raise ValueError('unknown motion algorithm')
-    difference = FrameDifferenceMotion(pixel_threshold=20 if sensitivity_config.level == 1 else 15,
-        min_area=max(1, int(200 * 5 / sensitivity_config.level)), exclusions=excluded_areas) if algorithm == 'difference' else None
+    difference = FrameDifferenceMotion(exclusions=excluded_areas) if algorithm == 'difference' else None
+    if difference is not None:
+        configure_difference(difference, sensitivity_config.level)
     model = None
     motion_detector = cv2.createBackgroundSubtractorMOG2(
         history=500,
@@ -1368,6 +1375,12 @@ def run_detection(
 
             if not skip_detection_for_recording and detection_due:
                 next_detection_time = loop_now + DETECTION_INTERVAL_SECONDS
+                if motion_sensitivity_provider is not None:
+                    level = motion_sensitivity_provider()
+                    if level != sensitivity_config.level:
+                        sensitivity_config = motion_sensitivity_config(level)
+                        if difference is not None:
+                            configure_difference(difference, sensitivity_config.level)
                 if exclusions_provider is not None:
                     # The web app validates and atomically publishes each camera's areas.
                     exclusions = exclusions_provider()

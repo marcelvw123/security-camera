@@ -440,6 +440,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_source_id=worker.source_id,
             object_result_callback=worker.record_objects,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
+            motion_sensitivity_provider=lambda: worker.sensitivity,
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
             motion_recording_started=worker.note_motion_recording,
             object_main_stream_provider=current_main_stream if main_url else None,
@@ -946,6 +947,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_stream_stop()
         if parsed.path == "/api/stream/main-stream":
             return self.handle_main_stream()
+        if parsed.path == "/api/stream/sensitivity":
+            return self.handle_sensitivity()
         if parsed.path == "/api/stream/recording-interval":
             return self.handle_recording_interval()
         if parsed.path == "/api/stream/instant-human-area":
@@ -1105,6 +1108,24 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return self.send_json({"error": "Could not save camera settings."}, HTTPStatus.INTERNAL_SERVER_ERROR)
         return self.send_json({"use_main_stream": enabled})
+
+    def handle_sensitivity(self):
+        payload = self.read_json()
+        source_id = str(payload.get('source_id', '')).strip()
+        level = payload.get('sensitivity')
+        if type(level) is not int or not 1 <= level <= 10:
+            return self.send_json({'error': 'Choose a level from 1 to 10.'}, HTTPStatus.BAD_REQUEST)
+        try:
+            with APP_STATE.lock:
+                worker = APP_STATE.get_worker(source_id)
+                selected = CAMERA_REGISTRY.read().get(source_id)
+                if worker is None or selected is None:
+                    return self.send_json({'error': 'Camera is not running.'}, HTTPStatus.NOT_FOUND)
+                CAMERA_REGISTRY.put(source_id, dict(selected, sensitivity=level))
+                worker.sensitivity = level
+        except (OSError, ValueError):
+            return self.send_json({'error': 'Could not save motion sensitivity.'}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        return self.send_json({'source_id': source_id, 'sensitivity': level})
 
     def handle_recording_interval(self):
         payload = self.read_json()
@@ -1881,6 +1902,14 @@ INDEX_HTML = r"""<!doctype html>
         <input id="manualChannel" placeholder="101">
     <div id="connectionMessage" class="status" role="status"></div>
   </dialog>
+  <dialog id="levelDialog" class="interval-dialog" aria-labelledby="levelTitle">
+    <h2 id="levelTitle">Motion sensitivity</h2>
+    <p class="status">Higher levels pick up smaller movements, including distant pedestrians. They can also cause more recordings. Default is 5.</p>
+    <label for="levelValue">Sensitivity (1–10)</label>
+    <select id="levelValue"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select>
+    <div id="levelStatus" class="status" role="status"></div>
+    <div class="actions"><button id="levelCancel" class="secondary">Cancel</button><button id="levelSave">Save</button></div>
+  </dialog>
   <dialog id="motionIntervalDialog" class="interval-dialog" aria-labelledby="motionIntervalTitle">
     <h2 id="motionIntervalTitle">Motion clip interval</h2>
     <p class="status">Time between motion clip starts. Motion and object detection continue throughout. Enter 0 to record continuously while motion persists.</p>
@@ -2068,6 +2097,7 @@ INDEX_HTML = r"""<!doctype html>
               </button>
               ${preview.previewEnabled ? `<button class="secondary" data-zone-id="${encodeURIComponent(preview.sourceId)}">Excluded areas</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Person priority areas (${preview.instantHumanAreas.length})</button>` : ""}
+              <button class="secondary" data-motion-level="${encodeURIComponent(preview.sourceId)}">Motion sensitivity: ${preview.sensitivity ?? 5}/10</button>
               <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
               ${preview.useMainStream == null ? "" : `<button class="secondary" data-main-toggle="${encodeURIComponent(preview.sourceId)}" aria-pressed="${preview.useMainStream}" title="Prefer the main stream for object detection and saved images. Motion stays on the substream.">Main stream for detection: ${preview.useMainStream ? 'On' : 'Off'}</button>`}
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
@@ -2077,7 +2107,6 @@ INDEX_HTML = r"""<!doctype html>
             <span class="preview-badge recording-indicator ${preview.recording ? "active" : ""}" role="status">${preview.recording ? "Motion: recording" : (preview.status && preview.status.toLowerCase().includes("paused") ? escapeHtml(preview.status) : "Motion: idle")}</span>
             ${preview.directMainStream ? '<span class="preview-badge">Main stream (direct)</span>' : ''}
             <span class="preview-badge" data-motion-cooldown-id="${encodeURIComponent(preview.sourceId)}" hidden></span>
-            <span class="preview-badge">Sensitivity ${preview.sensitivity == null ? "starting" : `${escapeHtml(String(preview.sensitivity))}/10`}</span>
             <span class="preview-badge recording-indicator ${preview.objectRecording ? "active" : ""}" role="status">${preview.objectRecording ? "Object: recording" : (preview.objectStatus === "ready" ? "Object: idle" : `Object detection: ${escapeHtml(preview.objectStatus)}`)}</span>
             <span class="preview-badge detection-indicator ${preview.detectedObjects.length ? "active" : ""}" role="status">${preview.detectedObjects.length ? `Detected: ${escapeHtml(preview.detectedObjects.join(", "))}` : (preview.objectProcessing ? "Objects: checking" : "Objects: none recent")}</span>
           </div>
@@ -2567,6 +2596,24 @@ INDEX_HTML = r"""<!doctype html>
       }
     });
 
+    $('levelCancel').onclick = () => $('levelDialog').close();
+    $('levelSave').onclick = async () => {
+      const dialog = $('levelDialog');
+      const id = dialog.dataset.camera;
+      $('levelSave').disabled = true;
+      try {
+        const data = await jsonFetch('/api/stream/sensitivity', {source_id:id, sensitivity:Number($('levelValue').value)});
+        state.sensitivities[id] = data.sensitivity;
+        for (const input of document.querySelectorAll('[data-sensitivity-id]')) {
+          if (input.dataset.sensitivityId === id) input.value = data.sensitivity;
+        }
+        dialog.close();
+        saveState();
+        await pollWorkers();
+      } catch (error) { $('levelStatus').textContent = error.message; }
+      finally { $('levelSave').disabled = false; }
+    };
+
     let intervalCamera = null;
     function openMotionInterval(sourceId) {
       const preview = state.previews.get(sourceId);
@@ -3029,6 +3076,17 @@ INDEX_HTML = r"""<!doctype html>
       const mediaFolder = event.target.dataset.mediaFolder;
       const zoneId = event.target.dataset.zoneId;
       const instantZoneId = event.target.dataset.instantZoneId;
+      if (event.target.dataset.motionLevel !== undefined) {
+        const dialog = $('levelDialog');
+        const id = decodeURIComponent(event.target.dataset.motionLevel);
+        const preview = state.previews.get(id);
+        if (!preview || $('levelSave').disabled) return;
+        dialog.dataset.camera = id;
+        $('levelTitle').textContent = 'Motion sensitivity — ' + preview.label;
+        $('levelValue').value = preview.sensitivity;
+        $('levelStatus').textContent = '';
+        dialog.showModal();
+      }
       const intervalId = event.target.dataset.motionIntervalId;
       if (event.target.dataset.mainToggle !== undefined) toggleMainStream(event.target);
       if (startIndex !== undefined) startStream(Number(startIndex));

@@ -19,6 +19,8 @@ For an encrypted Hikvision H.264 substream, select **Use main stream for object 
 
 On the first restore after upgrading, previously selected cameras import their old `OBJECT_MAIN_STREAM_CHANNELS` preference. Once restored, you can remove that line from `.env`.
 
+On each running camera, select **Motion sensitivity**, choose a level from 1 to 10, and save. Higher levels pick up smaller movements but may trigger more recordings. Start at 5 and try 7 for distant pedestrians. Changes apply on the next motion check and survive service restarts. They leave YOLO confidence, priority areas and recording intervals unchanged.
+
 Select up to four cameras in the console and set sensitivity and exclusion areas individually. Selected cameras are stored privately under `~/.local/state/securitycamera/cameras.json` and restored after a process restart. The file contains camera credentials and must remain private to the Pi user. Stop a camera in the console if it should not restart. The web service template is `deploy/systemd/security-camera-web-user.service`; install it under `~/.config/systemd/user/`, enable lingering using `loginctl enable-linger`, and enable the service only after stopping any existing instance. Never run both the old headless detector and the web app for the same cameras.
 
 For remote support, enable Raspberry Pi Connect and link it to the owner's Raspberry Pi account with `rpi-connect signin`. Keep lingering enabled so remote shell works after reboot. Follow the official Raspberry Pi Connect documentation for account linking and troubleshooting.
