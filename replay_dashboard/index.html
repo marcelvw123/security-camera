@@ -516,12 +516,28 @@ function render(data) {
     return [row];
   }));
 }
-async function refresh(force = false) {
+let touchingDashboard = false;
+for (const type of ['touchstart', 'touchend', 'touchcancel']) {
+  document.addEventListener(type, event => {
+    touchingDashboard = event.touches.length > 0;
+  }, {passive: true});
+}
+function selectingText() {
+  const selection = window.getSelection();
+  return touchingDashboard || (selection && !selection.isCollapsed);
+}
+async function refresh(force = false, background = false) {
   try {
     const response = await fetch(force ? '/api/replay?refresh=1' : '/api/replay');
     if (!response.ok) throw Error();
-    render(await response.json());
-  } catch { $('phase').textContent = 'Dashboard connection unavailable'; }
+    const data = await response.json();
+    if (background && current && (selectingText() || pendingAction ||
+        ($('phase').textContent !== 'Dashboard connection unavailable' &&
+         JSON.stringify(current) === JSON.stringify(data)))) return;
+    render(data);
+  } catch {
+    if (!background || !selectingText()) $('phase').textContent = 'Dashboard connection unavailable';
+  }
 }
 async function submit(url, body) {
   pendingAction = true;
@@ -565,7 +581,7 @@ $('download').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 (async function poll() {
-  await refresh();
+  await refresh(false, true);
   setTimeout(poll, 1250);
 })();
 </script>
