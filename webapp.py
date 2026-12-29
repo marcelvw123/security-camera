@@ -31,6 +31,7 @@ from app_config import load_dotenv
 from camera_discovery import DiscoveredStream
 import web_discovery
 from camera_registry import CameraRegistry
+from detector_geometry import ASPECT_RATIOS, camera_key
 from main_stream_frames import MainStreamFrames, paired_main_stream
 from archive_client import archive_request, list_archive
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
@@ -173,6 +174,9 @@ class WorkerState:
     sensitivity: int = 5
     motion_algorithm: str = "difference"
     motion_record_interval_seconds: int = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
+    aspect_key: str | None = None
+    aspect_ratio: str | None = None
+    geometry: dict = field(default_factory=dict)
     direct_main_stream: bool = False
     main_stream_supported: bool = False
     use_main_stream: bool = False
@@ -257,6 +261,9 @@ class WebAppState:
                     "sensitivity": worker.sensitivity,
                     "motion_algorithm": worker.motion_algorithm,
                     "direct_main_stream": worker.direct_main_stream,
+                    "aspect_ratio": worker.aspect_ratio or worker.geometry.get("legacy", "auto"),
+                    "geometry": worker.geometry,
+                    "aspect_pending": worker.aspect_ratio != worker.geometry.get("applied"),
                     "use_main_stream": worker.use_main_stream if worker.main_stream_supported else None,
                     "motion_record_interval_seconds": worker.motion_record_interval_seconds,
                     "motion_cooldown_remaining_seconds": worker.motion_cooldown_remaining(),
@@ -278,6 +285,8 @@ class WebAppState:
 
 APP_STATE = WebAppState()
 CAMERA_REGISTRY = CameraRegistry()
+# Unlike the active camera list, preferences survive Stop and are scoped to the recorder.
+ASPECT_SETTINGS = CameraRegistry(CAMERA_REGISTRY.path.with_name("aspect_ratios.json"), max_entries=None)
 SUPERVISOR_STOP = threading.Event()
 from clip_replay import ClipReplay
 CLIP_REPLAY = ClipReplay(Path.home() / 'SecurityCamera' / 'clip_tests')
@@ -406,6 +415,21 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
     sampler = None
     try:
         stream_url = camera_stream_url(stream, settings)
+        key = camera_key(stream_url, worker.source_id)
+        if key:
+            with APP_STATE.lock:
+                try:
+                    saved = ASPECT_SETTINGS.read().get(key, {}).get('ratio')
+                    worker.aspect_ratio = saved if saved in ASPECT_RATIOS else None
+                except (OSError, ValueError):
+                    logging.warning('Cannot read camera aspect ratios, using stream defaults')
+                worker.aspect_key = key
+
+        def report_geometry(applied, view, raw, frame):
+            source = (view or {}).get("source")
+            worker.geometry = dict(applied=applied, legacy=source if source in ASPECT_RATIOS else 'auto',
+                                   decoded=[raw[1], raw[0]], display=[frame[1], frame[0]])
+
         main_url = paired_main_stream(stream_url) if worker.main_stream_supported else None
 
         def current_main_stream():
@@ -441,6 +465,8 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_result_callback=worker.record_objects,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_sensitivity_provider=lambda: worker.sensitivity,
+            aspect_ratio_provider=lambda: worker.aspect_ratio,
+            geometry_callback=report_geometry,
             motion_record_interval_provider=lambda: worker.motion_record_interval_seconds,
             motion_recording_started=worker.note_motion_recording,
             object_main_stream_provider=current_main_stream if main_url else None,
@@ -992,6 +1018,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.handle_stream_start()
         if parsed.path == "/api/stream/stop":
             return self.handle_stream_stop()
+        if parsed.path == "/api/stream/aspect-ratio":
+            return self.handle_aspect_ratio()
         if parsed.path == "/api/stream/main-stream":
             return self.handle_main_stream()
         if parsed.path == "/api/stream/sensitivity":
@@ -1135,6 +1163,23 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             logging.exception("Could not persist camera selection")
             return self.send_json({"error": "Could not save camera selection."}, HTTPStatus.INTERNAL_SERVER_ERROR)
         self.send_json({"worker": {"source_id": worker.source_id, "label": worker.label}})
+
+    def handle_aspect_ratio(self):
+        payload = self.read_json()
+        source_id = str(payload.get("source_id", "")).strip()
+        ratio = payload.get("aspect_ratio")
+        if ratio not in ASPECT_RATIOS:
+            return self.send_json({"error": "Invalid camera aspect ratio."}, HTTPStatus.BAD_REQUEST)
+        try:
+            with APP_STATE.lock:
+                worker = APP_STATE.get_worker(source_id)
+                if not worker or not worker.aspect_key or worker.stop_event.is_set():
+                    return self.send_json({"error": "Camera is not ready."}, HTTPStatus.CONFLICT)
+                ASPECT_SETTINGS.put(worker.aspect_key, {"ratio": ratio})
+                worker.aspect_ratio = ratio
+        except (OSError, ValueError):
+            return self.send_json({"error": "Could not save aspect ratio."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        return self.send_json({"source_id": source_id, "aspect_ratio": ratio})
 
     def handle_main_stream(self):
         payload = self.read_json()
@@ -1613,6 +1658,10 @@ INDEX_HTML = r"""<!doctype html>
     }
     .preview-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; }
     .preview-actions button { min-height: 27px; padding: 4px 7px; font-size: 11px; line-height: 1.2; }
+    .ratio-control { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; flex-wrap: wrap; }
+    .ratio-control label { margin: 0; font-size: 12px; }
+    .ratio-control select { width: auto; min-height: 30px; padding: 3px 8px; font-size: 13px; }
+    .ratio-control span { font-size: 12px; color: var(--muted); }
     .preview-item img {
       display: block;
       width: 100%;
@@ -2124,7 +2173,53 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
 
+    const ratioSaving = new Set();
+    function ratioControl(preview) {
+      const id = encodeURIComponent(preview.sourceId);
+      const geometry = preview.geometry;
+      if (!geometry?.display) return "";
+      const options = [["auto", "Auto"], ["native", "Original"], ["16:9", "16:9"],
+                       ["4:3", "4:3"], ["16:10", "16:10"], ["5:4", "5:4"]];
+      const resolution = geometry.display.join(" × ");
+      const status = ratioSaving.has(preview.sourceId) ? "Saving…" : preview.aspectPending
+        ? (preview.recording || preview.objectRecording ? "Saved · applies after recording" : "Applying…")
+        : resolution;
+      return `<div class="ratio-control">
+        <label for="ratio-${id}">Aspect ratio</label>
+        <select id="ratio-${id}" data-aspect-id="${id}" title="Auto uses stream metadata. Original keeps the decoded pixels." ${ratioSaving.has(preview.sourceId) ? "disabled" : ""}>
+          ${options.map(([value, label]) => `<option value="${value}" ${value === preview.aspectRatio ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        <span role="status" title="Decoded size ${escapeAttribute(geometry.decoded.join(" × "))}">${escapeHtml(status)}</span>
+      </div>`;
+    }
+
+    $("previewGrid").addEventListener("change", async event => {
+      const select = event.target.closest("[data-aspect-id]");
+      if (!select) return;
+      const sourceId = decodeURIComponent(select.dataset.aspectId);
+      const choice = select.value;
+      ratioSaving.add(sourceId);
+      select.blur();
+      select.disabled = true;
+      try {
+        const result = await jsonFetch("/api/stream/aspect-ratio", {source_id: sourceId, aspect_ratio: choice});
+        const preview = state.previews.get(sourceId);
+        if (preview) {
+          preview.aspectRatio = result.aspect_ratio;
+          preview.aspectPending = preview.geometry?.applied !== result.aspect_ratio;
+        }
+      } catch (error) {
+        window.alert(error.message);
+      } finally {
+        ratioSaving.delete(sourceId);
+        renderPreviews();
+        await pollWorkers();
+      }
+    });
+
     function renderPreviews() {
+      // The worker poll must not tear down a dropdown while it is open.
+      if (document.activeElement?.matches("[data-aspect-id]")) return;
       const grid = $("previewGrid");
       if (!state.previews.size) {
         grid.innerHTML = `<div class="status">No active previews.</div>`;
@@ -2147,6 +2242,7 @@ INDEX_HTML = r"""<!doctype html>
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
           </div>
+          ${ratioControl(preview)}
           <div class="preview-statuses">
             <span class="preview-badge recording-indicator ${preview.recording ? "active" : ""}" role="status">${preview.recording ? "Motion: recording" : (preview.status && preview.status.toLowerCase().includes("paused") ? escapeHtml(preview.status) : "Motion: idle")}</span>
             ${preview.directMainStream ? '<span class="preview-badge">Main stream (direct)</span>' : ''}
@@ -2839,6 +2935,10 @@ INDEX_HTML = r"""<!doctype html>
         }
         for (const worker of data.workers) {
           addPreview(worker.source_id, worker.label, worker.preview_enabled, worker.excluded_areas || [], worker.recording, worker.status, worker.object_recording, worker.object_detection_status, worker.sensitivity, worker.object_processing, worker.detected_objects || [], worker.motion_record_interval_seconds, worker.instant_human_areas || [], worker.motion_cooldown_remaining_seconds, worker.use_main_stream, worker.direct_main_stream);
+          const preview = state.previews.get(worker.source_id);
+          preview.geometry = worker.geometry;
+          preview.aspectPending = worker.aspect_pending;
+          if (!ratioSaving.has(worker.source_id)) preview.aspectRatio = worker.aspect_ratio;
         }
         for (const sourceId of Array.from(state.previews.keys())) {
           if (!activeIds.has(sourceId)) state.previews.delete(sourceId);

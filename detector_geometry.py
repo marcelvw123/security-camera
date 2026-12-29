@@ -19,7 +19,10 @@ def capture_sar(capture):
         return None
 
 
-def stream_key(url, camera, role, shape):
+ASPECT_RATIOS = ('auto', 'native', '16:9', '4:3', '16:10', '5:4')
+
+
+def camera_key(url, camera):
     # Never include RTSP credentials, paths or query parameters in diagnostics.
     try:
         parsed = urlsplit(url)
@@ -28,7 +31,12 @@ def stream_key(url, camera, role, shape):
         port = parsed.port or (554 if parsed.scheme == 'rtsp' else 322)
     except (TypeError, ValueError):
         return None
-    return f'{parsed.hostname}:{port}/{camera}/{role}/{shape[1]}x{shape[0]}'
+    return f'{parsed.hostname}:{port}/{camera}'
+
+
+def stream_key(url, camera, role, shape):
+    key = camera_key(url, camera)
+    return f'{key}/{role}/{shape[1]}x{shape[0]}' if key else None
 
 
 def load_profiles():
@@ -104,11 +112,16 @@ class StreamGeometry:
         self.last_key = None
         self.view = None
 
-    def normalize(self, frame, sar=None):
+    def normalize(self, frame, sar=None, choice=None):
         shape = frame.shape[:2]
-        if self.last_key != (shape, sar):
-            self.view = resolve_view(self.profiles, self.url, self.camera, self.role, shape, sar)
-            self.last_key = (shape, sar)
+        if self.last_key != (shape, sar, choice):
+            # An explicit Auto must bypass any older fixed environment profile.
+            profiles = self.profiles
+            if choice is not None:
+                key = stream_key(self.url, self.camera, self.role, shape)
+                profiles = {} if choice == 'auto' else {key: {'display': choice}}
+            self.view = resolve_view(profiles, self.url, self.camera, self.role, shape, sar)
+            self.last_key = (shape, sar, choice)
             if self.view:
                 target = shape[0] * self.view['display_ratio']
                 width = shape[1] if abs(target - shape[1]) < .5 else 2 * round(target / 2)

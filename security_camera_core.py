@@ -1105,6 +1105,8 @@ def run_detection(
     object_main_stream_provider=None,
     motion_recording_started=None,
     motion_sensitivity_provider=None,
+    aspect_ratio_provider=None,
+    geometry_callback=None,
 ):
     # This branch deliberately runs motion capture only, regardless of legacy settings.
     upload_on_motion = True
@@ -1200,6 +1202,7 @@ def run_detection(
                     wait_before_reconnect(stop_requested)
                     continue
 
+                active_ratio = aspect_ratio_provider() if aspect_ratio_provider else None
                 direct = StreamGeometry(profiles, rtsp_url, object_source_id or window_title, 'direct')
                 paired = StreamGeometry(profiles, rtsp_url, object_source_id or window_title, 'paired')
                 # A new stream needs a fresh background, including after reconnect.
@@ -1365,7 +1368,28 @@ def run_detection(
             consecutive_read_failures = 0
             source = frame
             if not replay:
-                frame = direct.normalize(source, capture_sar(cap))
+                requested = aspect_ratio_provider() if aspect_ratio_provider else None
+                # Never mix dimensions in an open recording or its pre-roll.
+                if (requested != active_ratio and writer is None
+                        and (object_recorder is None or object_recorder.writer is None)):
+                    active_ratio = requested
+                    preroll.clear()
+                    if object_recorder is not None:
+                        object_recorder.detector.remove(object_recorder.camera)
+                        object_recorder.weak_motion_vehicle.clear()
+                    if difference is not None:
+                        difference.reset()
+                    if shadow is not None:
+                        shadow.reset()
+                    motion_detector = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50, detectShadows=True)
+                    motion_ready_at = time.monotonic() + MOTION_WARMUP_SECONDS
+                    last_overlay_motion_boxes = []
+                    last_overlay_motion_detected = False
+                    next_detection_time = 0.
+                previous_key = direct.last_key
+                frame = direct.normalize(source, capture_sar(cap), active_ratio)
+                if geometry_callback and previous_key != direct.last_key:
+                    geometry_callback(active_ratio, direct.view, source.shape, frame.shape)
             replay_capture_at = None
             if replay:
                 from datetime import timedelta
@@ -1629,7 +1653,7 @@ def run_detection(
                             sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
                             if sample is not None:
                                 sampled_at, captured_at, main_source, main_sar = sample
-                                main_frame = paired.normalize(main_source, main_sar)
+                                main_frame = paired.normalize(main_source, main_sar, active_ratio)
                                 main_options = dict(instant_options)
                                 main_options.pop('detector_view', None)
                                 main_options.pop('source_frame', None)

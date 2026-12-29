@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 class CameraRegistry:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, max_entries=4):
+        self.max_entries = max_entries
         self.path = Path(path or (Path.home() / '.local/state/securitycamera/cameras.json'))
         self.lock = threading.RLock()
 
@@ -44,7 +45,7 @@ class CameraRegistry:
     def put(self, source_id, payload):
         with self.lock:
             data = self.read()
-            if source_id not in data and len(data) >= 4:
+            if self.max_entries is not None and source_id not in data and len(data) >= self.max_entries:
                 raise ValueError('At most four cameras may be selected')
             data[source_id] = payload
             self._write(data)
