@@ -1,4 +1,6 @@
 """One-pass scene and motion zoom for wide display formats."""
+from arm_detector import VEHICLES
+from replay_object_checks import intersection_over_union
 from motion_crop import merge_scene_detections, select_motion_crop
 
 
@@ -63,7 +65,8 @@ def _predict(model, frame, scene_height, window):
         if 0 <= l < r <= 960 and 0 <= t < b <= scene_height:
             box = [l*width/960, t*height/scene_height, r*width/960, b*height/scene_height]
             full.append(dict(item, box=box))
-        elif (window and item['label'] == 'person' and 1 < l < r < 959
+        elif (window and (item['label'] == 'person' or item['label'] in VEHICLES)
+              and 1 < l < r < 959
               and start+1 < t < b < 959):
             box = [x+l*w/960, y+(t-start)*h/(960-start),
                    x+r*w/960, y+(b-start)*h/(960-start)]
@@ -71,8 +74,24 @@ def _predict(model, frame, scene_height, window):
     if not zoom:
         return full
     people = [d for d in full if d['label'] == 'person']
-    return ([d for d in full if d['label'] != 'person']
-            + merge_scene_detections(people, zoom, overlap_threshold=.4))
+    closeups = [d for d in zoom if d['label'] == 'person']
+    others = [d for d in full if d['label'] != 'person']
+    # Match each vehicle across views once. Nearby cars in the same view
+    # have already passed the model's own duplicate suppression.
+    unmatched = {i: d for i, d in enumerate(others) if d['label'] in VEHICLES}
+    for vehicle in sorted((d for d in zoom if d['label'] in VEHICLES),
+                          key=lambda d: d['confidence'], reverse=True):
+        overlap, index = max(((intersection_over_union(vehicle['box'], d['box']), i)
+                              for i, d in unmatched.items()), default=(0, None))
+        if overlap >= .4:
+            original = unmatched.pop(index)
+            if vehicle['confidence'] > original['confidence']:
+                others[index] = vehicle
+        else:
+            others.append(vehicle)
+    if closeups:
+        people = merge_scene_detections(people, closeups, overlap_threshold=.4)
+    return others + people
 
 
 class MirroredModel:
