@@ -117,16 +117,21 @@ class MotionView:
         self.view = view
         self.metadata = {'mode': 'native'}
 
-    def predict(self, frame):
-        height, width = frame.shape[:2]
+    def window(self, frame):
         ratio = self.view['display_ratio']
-        if not 1.5 <= ratio <= 2.5:
-            return self.model.predict(frame)
+        if 1.5 <= ratio <= 2.5:
+            return motion_window(self.regions, frame.shape[1], frame.shape[0], round(960 / ratio))
+        return None
+
+    def predict(self, frame):
+        ratio = self.view['display_ratio']
+        window = self.window(frame)
         scene_height = round(960/ratio)
-        window = motion_window(self.regions, width, height, scene_height)
         if window is None:
             return self.model.predict(frame)
         self.metadata = dict(self.view, mode='motion_zoom', window_xywh=window,
                              scene_height=scene_height, canvas_size=960)
+        if self.view.get('display_size', frame.shape[1::-1]) != frame.shape[1::-1]:
+            self.metadata['window_space'] = 'decoded'
         predictor = MirroredModel(self.model) if self.view['mirror'] else self.model
         return _predict(predictor, frame, scene_height, window)

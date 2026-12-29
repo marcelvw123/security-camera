@@ -165,7 +165,7 @@ class DetectorGeometryTests(unittest.TestCase):
             np.testing.assert_array_equal(preview, model.predict.call_args.args[0])
             np.testing.assert_array_equal(cv2.imread(str(path)), frame)
 
-    def test_live_capture_normalizes_once_before_motion_recording_and_preview(self):
+    def test_native_capture_projects_motion_and_preview_without_expansion(self):
         import cv2
         import tempfile
         from pathlib import Path
@@ -194,11 +194,64 @@ class DetectorGeometryTests(unittest.TestCase):
                                motion_algorithm='background')
         frame = recorder.observe.call_args.args[0]
         self.assertIs(frame, buffer.return_value.add.call_args.args[1])
-        self.assertEqual(frame.shape, (1080, 1920, 3))
-        self.assertIs(recorder.observe.call_args.kwargs['source_frame'], raw)
-        self.assertEqual(recorder.observe.call_args.args[3], [(500, 468, 152, 40)])
+        self.assertIs(frame, raw)
+        self.assertEqual(recorder.observe.call_args.kwargs['detector_view']['display_size'], (1920, 1080))
+        self.assertEqual(recorder.observe.call_args.args[3], [(250, 468, 76, 40)])
         self.assertEqual(detect.call_args.args[0].shape, (540, 960, 3))
         self.assertEqual(detect.call_args.args[2].min_motion_area, 500)
         self.assertEqual(cv2.imdecode(np.frombuffer(output[0], np.uint8), 1).shape, (540, 960, 3))
         self.assertFalse(raw.any())
         self.assertFalse(frame.any())
+
+    def test_native_queue_zoom_evidence_and_archive(self):
+        import cv2
+        import json
+        import tempfile
+        from pathlib import Path
+        import webapp
+        from arm_detector import Arm960
+
+        class Done(BaseException):
+            pass
+
+        raw = np.random.default_rng(9).integers(0, 256, self.shape, np.uint8)
+        geometry = StreamGeometry({}, self.url, 'manual:301', 'direct')
+        geometry.resolve(raw, Fraction(2))
+        for regions, zoom in [([(250, 468, 76, 40)], True), ([(0, 0, 960, 1080)], False)]:
+            model = Mock(spec=Arm960)
+            model._can_preview = False
+            model.predict.return_value = [dict(label='person', box=[100, 50, 150, 100], confidence=.9)]
+            with patch('object_detection.threading.Thread'):
+                detector = SharedObjectDetector('unused')
+            detector.submit('a', raw, 1, regions, detector_view=geometry.view)
+            frame_id = detector.pending['a'][7]
+            self.assertEqual(detector.pending['a'][0].shape, raw.shape)
+            self.assertEqual(detector.preview_frame(frame_id).shape, (540, 960, 3))
+            with patch('object_detection.load_live_model', return_value=model), \
+                 patch('analyzed_frames.AnalyzedFrames') as archive, \
+                 patch.object(detector.condition, 'wait_for', side_effect=[True, Done]), \
+                 self.assertRaises(Done):
+                detector._run()
+            model.predict.assert_called_once()
+            _, _, saved, record = archive.return_value.submit.call_args.args
+            np.testing.assert_array_equal(saved, raw)
+            self.assertEqual(record['display_size'], (1920, 1080))
+            self.assertEqual(record['motion_regions'], regions)
+            result = detector.take('a')
+            self.assertEqual(result[3].shape, (1080, 1920, 3))
+            self.assertEqual(result[2][0][1][0], record['detections'][0]['box'][0]*2)
+            self.assertEqual(detector.preview_frame(frame_id).shape, (540, 960, 3))
+            if not zoom:
+                self.assertEqual(model.predict.call_args.args[0].shape, (1080, 1920, 3))
+                continue
+            self.assertEqual(record['detector_view']['window_space'], 'decoded')
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'frame_test.png'
+                cv2.imwrite(str(path), saved)
+                path.with_suffix('.json').write_text(json.dumps(record))
+                handler = Mock(path='/api/detector/view/frame_test.png')
+                with patch.object(webapp, 'media_path_for_name', return_value=path):
+                    webapp.SecurityCameraWebHandler.do_GET(handler)
+                data, _ = handler.send_assessment_content.call_args.args
+                np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(data, np.uint8), 1),
+                                              model.predict.call_args.args[0])

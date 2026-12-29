@@ -13,7 +13,7 @@ from typing import Optional, Set
 from urllib.parse import quote
 
 from motion_difference import FrameDifferenceMotion
-from detector_geometry import capture_sar, load_profiles, project_regions, StreamGeometry
+from detector_geometry import capture_sar, load_profiles, preview_pixels, project_regions, StreamGeometry
 from motion_preroll import AsyncPreRollWriter, MotionPreRoll
 from motion_shadow import MotionShadowComparison
 from motion_clip_metadata import start_metadata, update_metadata, finish_metadata, load_metadata
@@ -884,11 +884,9 @@ def emit_preview_frame(frame, frame_callback):
         frame_callback(buffer.tobytes())
 
 
-def display_motion(frame, source_shape, detector, config, exclusions):
+def display_motion(frame, source_shape, detector, config, exclusions, size=None):
     """Bound background model memory and keep area thresholds in decoded pixel units."""
-    height, width = frame.shape[:2]
-    scale = min(1., 960 / width)
-    small = cv2.resize(frame, (960, round(height * scale)), interpolation=cv2.INTER_AREA) if scale < 1 else frame
+    small = preview_pixels(frame, size or frame.shape[1::-1])
     area_scale = small.shape[0] * small.shape[1] / (source_shape[0] * source_shape[1])
     adjusted = MotionSensitivityConfig(config.level, max(1, round(config.min_motion_area * area_scale)))
     boxes = detect_motion(small, detector, adjusted, exclusions)
@@ -1165,12 +1163,18 @@ def run_detection(
     # An inference result may arrive up to eight seconds after capture.
     preroll = MotionPreRoll(seconds=max(MOTION_PREROLL_SECONDS, MOTION_WARMUP_SECONDS + 9),
                             max_bytes=16 * 1024 * 1024) if object_detector is not None else MotionPreRoll(seconds=MOTION_PREROLL_SECONDS)
+    # Both clip writers consume native frames. ManagedVideoWriter resizes on
+    # its background thread, after the pre-roll and live queues.
+    display_size = None
+    def clip_writer(path, fps, size):
+        return create_video_writer(path, fps, display_size or size)
+
     object_recorder = None
     pending_alerts = []
     if object_detector is not None:
         from object_detection import ObjectClipRecorder
         object_recorder = ObjectClipRecorder(object_detector, object_source_id or window_title, object_output_dir,
-            create_video_writer, object_status_callback or (lambda _recording: None), preroll,
+            clip_writer, object_status_callback or (lambda _recording: None), preroll,
             MOTION_MIN_FREE_MB * 1024 * 1024, alert_camera=window_title, send_alerts=not bool(replay))
     shadow = MotionShadowComparison(window_title) if MOTION_SHADOW_ENABLED else None
     storage_warning_at = 0.0
@@ -1366,7 +1370,7 @@ def run_detection(
                 continue
 
             consecutive_read_failures = 0
-            source = frame
+            display_size = frame.shape[1::-1]
             if not replay:
                 requested = aspect_ratio_provider() if aspect_ratio_provider else None
                 # Never mix dimensions in an open recording or its pre-roll.
@@ -1387,9 +1391,9 @@ def run_detection(
                     last_overlay_motion_detected = False
                     next_detection_time = 0.
                 previous_key = direct.last_key
-                frame = direct.normalize(source, capture_sar(cap), active_ratio)
+                display_size = direct.resolve(frame, capture_sar(cap), active_ratio)
                 if geometry_callback and previous_key != direct.last_key:
-                    geometry_callback(active_ratio, direct.view, source.shape, frame.shape)
+                    geometry_callback(active_ratio, direct.view, frame.shape, (*display_size[::-1], frame.shape[2]))
             replay_capture_at = None
             if replay:
                 from datetime import timedelta
@@ -1430,10 +1434,10 @@ def run_detection(
                     exclusions = exclusions_provider()
                     if difference is not None:
                         difference.exclusions = exclusions
-                if source is frame:
+                if display_size == frame.shape[1::-1]:
                     raw_boxes = detect_motion(frame, motion_detector, sensitivity_config, exclusions) if exclusions else detect_motion(frame, motion_detector, sensitivity_config)
                 else:
-                    raw_boxes = display_motion(frame, source.shape, motion_detector, sensitivity_config, exclusions)
+                    raw_boxes = display_motion(frame, frame.shape, motion_detector, sensitivity_config, exclusions, display_size)
                 motion_boxes = raw_boxes
                 if difference is not None:
                     try:
@@ -1518,9 +1522,14 @@ def run_detection(
                 last_overlay_motion_boxes = list(motion_boxes)
                 last_overlay_motion_detected = motion_detected
 
-            if not skip_detection_for_recording and (frame_count + 1) % PREVIEW_EVERY_N_FRAMES == 0:
-                annotated_frame = annotated_frame.copy()
-                draw_motion_boxes(annotated_frame, last_overlay_motion_boxes)
+            preview_due = (frame_callback is not None and (frame_count + 1) % PREVIEW_EVERY_N_FRAMES == 0
+                           and getattr(frame_callback, 'should_emit', lambda: True)())
+            if preview_due:
+                annotated_frame = preview_pixels(frame, display_size)
+                if annotated_frame is frame:
+                    annotated_frame = frame.copy()
+                overlay = project_regions(last_overlay_motion_boxes, frame.shape, annotated_frame.shape)
+                draw_motion_boxes(annotated_frame, [tuple(round(v) for v in box) for box in overlay])
                 draw_detection_status(
                     annotated_frame,
                     last_overlay_motion_detected,
@@ -1566,8 +1575,7 @@ def run_detection(
                 safe_window_title = safe_file_stem(window_title)
                 clip_prefix = "motion" if upload_on_motion else ("annotated_pending_scenario" if DETECT_DURING_RECORDING else "pending_scenario")
                 clip_path = motion_output_dir / f"{clip_prefix}_{safe_window_title}_{timestamp}.mp4"
-                height, width = annotated_frame.shape[:2]
-                raw_writer = create_video_writer(clip_path, fps, (width, height))
+                raw_writer = create_video_writer(clip_path, fps, display_size)
                 writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps, lead_seconds=MOTION_PREROLL_SECONDS)
                 clip_path = writer.path
                 active_clip_path = clip_path
@@ -1646,21 +1654,16 @@ def run_detection(
                     object_main_stream = object_main_stream_provider() if object_main_stream_provider else None
                     if motion_detected and direct.view:
                         instant_options['detector_view'] = direct.view
-                        if source is not frame:
-                            instant_options['source_frame'] = source
                     if object_main_stream is not None:
                         if motion_detected:
                             sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
                             if sample is not None:
-                                sampled_at, captured_at, main_source, main_sar = sample
-                                main_frame = paired.normalize(main_source, main_sar, active_ratio)
+                                sampled_at, captured_at, main_frame, main_sar = sample
+                                paired.resolve(main_frame, main_sar, active_ratio)
                                 main_options = dict(instant_options)
                                 main_options.pop('detector_view', None)
-                                main_options.pop('source_frame', None)
                                 if paired.view:
                                     main_options['detector_view'] = paired.view
-                                if main_source is not main_frame:
-                                    main_options['source_frame'] = main_source
                                 main_boxes = project_regions(motion_boxes, frame.shape, main_frame.shape)
                                 object_recorder.detector.submit(
                                     object_recorder.camera, main_frame, sampled_at, main_boxes,
@@ -1763,7 +1766,7 @@ def run_detection(
                     last_recording_raw_frame = None
 
             frame_count += 1
-            if frame_count % PREVIEW_EVERY_N_FRAMES == 0:
+            if preview_due:
                 emit_preview_frame(annotated_frame, frame_callback)
     finally:
         if object_recorder is not None:

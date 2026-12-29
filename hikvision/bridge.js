@@ -17,9 +17,9 @@ input.once('line',line=>{
   const sampleFps = Number(cfg.sample_fps);
   const sampling = Number.isInteger(sampleFps) && sampleFps > 0 && sampleFps <= 5;
   const decoderArgs = ['-hide_banner','-loglevel','error',
-    ...(sampling ? ['-threads','1'] : []), '-f','h264','-i','pipe:0','-an',
-    ...(sampling ? ['-vf', `fps=${sampleFps}`, '-threads','1'] : []),
-    '-c:v','mjpeg','-q:v','5','-f','image2pipe','pipe:1'];
+    '-threads','1', '-f','h264','-i','pipe:0','-an',
+    ...(sampling ? ['-vf', `fps=${sampleFps}`] : []),
+    '-threads','1','-c:v','mjpeg','-q:v','5','-f','image2pipe','pipe:1'];
   decoder=spawn('ffmpeg',decoderArgs,{stdio:['pipe','pipe','ignore']});
   decoder.on('error',()=>{console.error('Camera decoder unavailable');stop();}); decoder.on('close',()=>{stop();process.exitCode=1;});
   decoder.stdin.on('error',stop); decoder.stdout.pipe(process.stdout);

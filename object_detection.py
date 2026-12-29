@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arm_detector import Arm960, VEHICLES
-from detector_geometry import archive_record
+from detector_geometry import archive_record, preview_pixels, project_regions, resize_display
 from motion_view import MotionView
 from gate_view import GateView
 
@@ -188,13 +188,18 @@ class SharedObjectDetector:
                 self.input_previews.popitem(last=False)
 
     def preview_frame(self, frame_id):
-        """Return the sampled frame in source pixels."""
+        """Resize for the queue UI outside the detector lock."""
         with self.condition:
             if self.processing_sample and self.processing_sample[0] == frame_id:
-                return self.processing_sample[1]
-            if self.last_processed and self.last_processed[0] == frame_id:
-                return self.last_processed[2]
-            return next((sample[0] for sample in self.pending.values() if sample[7] == frame_id), None)
+                _, frame, view = self.processing_sample
+            elif self.last_processed and self.last_processed[0] == frame_id:
+                frame, view = self.last_processed[2], self.last_processed[5]
+            else:
+                sample = next((s for s in self.pending.values() if s[7] == frame_id), None)
+                if sample is None:
+                    return None
+                frame, view = sample[0], sample[-1]
+        return preview_pixels(frame, view['display_size']) if view and 'display_size' in view else frame
 
     def remove(self, camera):
         with self.condition:
@@ -236,11 +241,19 @@ class SharedObjectDetector:
                     frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _, excluded_areas, source_frame, detector_view = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
-                    self.processing_sample = (frame_id, frame)
+                    self.processing_sample = (frame_id, frame, detector_view)
                 try:
                     predictor = model
+                    size = (detector_view or {}).get('display_size', frame.shape[1::-1])
                     if detector_view and mode == 'motion' and isinstance(model, Arm960):
                         predictor = MotionView(model, regions, detector_view)
+                    # Zoom constructs both tiles directly from decoded pixels. Other
+                    # paths preserve full-resolution contrast preprocessing.
+                    if size != frame.shape[1::-1] and not (isinstance(predictor, MotionView) and predictor.window(frame)):
+                        source_frame = frame
+                        frame = resize_display(frame, size)
+                        regions = project_regions(regions, source_frame.shape, frame.shape)
+                        predictor = model
                     detections, crop_result = process_detector_sample(
                         predictor, frame, mode, regions, captured_at, instant_areas, excluded_areas)
                 except Exception:
@@ -258,8 +271,17 @@ class SharedObjectDetector:
                         'failed': bool(crop_result.get('error')),
                         'detections': crop_result.get('full_frame_detections', []),
                     }
+                    if size != frame.shape[1::-1]:
+                        record['display_size'] = size
                     archive.submit(camera, frame_id, source_frame if source_frame is not None else frame,
                                    archive_record(record, frame, source_frame))
+                preview = source_frame if source_frame is not None else frame
+                if detections and size != frame.shape[1::-1]:
+                    # Evidence and notification images use display coordinates.
+                    sx = size[0] / frame.shape[1]
+                    detections = [(label, [l*sx, t, r*sx, b], confidence)
+                                  for label, (l, t, r, b), confidence in detections]
+                    frame = resize_display(frame, size)
                 with self.condition:
                     self.processing_camera = None
                     self.processing_started = None
@@ -267,7 +289,7 @@ class SharedObjectDetector:
                     if generation == self.generations.get(camera, 0):
                         labels = {label for label, _, _ in detections}
                         labels.update(item['label'] for item in crop_result.get('full_frame_detections', []))
-                        self.last_processed = (frame_id, camera, frame, sorted(labels), bool(crop_result.get('error')))
+                        self.last_processed = (frame_id, camera, preview, sorted(labels), bool(crop_result.get('error')), detector_view)
                         self.results[camera] = (timestamp, frame.shape[1], detections,
                                                 frame if detections or mode == 'scene' else None, crop_result)
         except Exception:
@@ -518,10 +540,8 @@ class ObjectClipRecorder:
         has_alert = any(check[3] for check in checked)
         exact_trigger = None
         if has_alert and captured is not None and self.send_alerts:
-            import cv2
-            trigger_frame = captured if captured.shape == frame.shape else cv2.resize(
-                captured, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
-            exact_trigger = (timestamp, trigger_frame)
+            # ManagedVideoWriter scales the trigger directly to the clip size.
+            exact_trigger = (timestamp, captured)
         if has_alert and not found:
             found.append('person')
         if exact_trigger is not None and self.writer is not None:

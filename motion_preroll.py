@@ -78,7 +78,7 @@ class AsyncPreRollWriter:
     The byte limit is per camera; a single oversized frame is allowed when empty.
     """
     def __init__(self, writer, preroll, trigger_time, fps,
-                 max_queue_bytes=48 * 1024 * 1024, max_frames=32, *, lead_seconds=None, exact_trigger=None):
+                 max_queue_bytes=24 * 1024 * 1024, max_frames=32, *, lead_seconds=None, exact_trigger=None):
         import threading
         if max_queue_bytes <= 0 or max_frames <= 0:
             raise ValueError('invalid video write queue limits')

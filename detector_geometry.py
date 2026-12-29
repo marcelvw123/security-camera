@@ -112,7 +112,7 @@ class StreamGeometry:
         self.last_key = None
         self.view = None
 
-    def normalize(self, frame, sar=None, choice=None):
+    def resolve(self, frame, sar=None, choice=None):
         shape = frame.shape[:2]
         if self.last_key != (shape, sar, choice):
             # An explicit Auto must bypass any older fixed environment profile.
@@ -133,7 +133,20 @@ class StreamGeometry:
                     logging.info('Camera %s %s decoded %sx%s, display %sx%s (%s, SAR %s)',
                                  self.camera, self.role, shape[1], shape[0], width, shape[0],
                                  self.view['source'], sar)
-        return resize_display(frame, self.view['display_size']) if self.view else frame
+        return self.view['display_size'] if self.view else (shape[1], shape[0])
+
+    def normalize(self, frame, sar=None, choice=None):
+        return resize_display(frame, self.resolve(frame, sar, choice))
+
+
+def preview_pixels(frame, size):
+    "Resize directly from decoded pixels, without a full display-sized copy."
+    import cv2
+    w, h = size
+    target = (960, max(1, round(h * 960 / w))) if w > 960 else size
+    if target == frame.shape[1::-1]:
+        return frame
+    return cv2.resize(frame, target, interpolation=cv2.INTER_AREA)
 
 
 def archive_record(record, frame, source):

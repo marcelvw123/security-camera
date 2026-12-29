@@ -830,11 +830,12 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 frame = cv2.imread(str(path))
                 if frame is None:
                     return self.send_error(HTTPStatus.NOT_FOUND)
-                if "display_size" in record:
+                zoom = parsed.path.startswith("/api/detector/view/")
+                view = record["detector_view"] if zoom else {}
+                if "display_size" in record and view.get("window_space") != "decoded":
                     frame = resize_display(frame, record["display_size"])
                 canvas = frame
-                if parsed.path.startswith("/api/detector/view/"):
-                    view = record["detector_view"]
+                if zoom:
                     if view["mode"] != "motion_zoom":
                         return self.send_error(HTTPStatus.NOT_FOUND)
                     canvas = build_canvas(frame, view["scene_height"], view["window_xywh"])

@@ -97,5 +97,5 @@ class CameraAspectTests(unittest.TestCase):
                 geometry_callback=lambda ratio, view, raw, display: changes.append((ratio, display[1])))
         self.assertEqual(changes, [('16:9', 192), ('4:3', 144)])
         self.assertEqual([call.args[1].shape[1] for call in buffer.return_value.add.call_args_list],
-                         [192, 192, 144])
+                         [96, 96, 96])
         self.assertEqual(buffer.return_value.clear.call_count, 2)
