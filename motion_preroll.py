@@ -2,6 +2,7 @@
 from collections import deque
 import math
 import logging
+import threading
 
 import cv2
 import numpy as np
@@ -90,6 +91,32 @@ class MotionPreRoll:
         return count / fps
 
 
+class ClipFinalizer:
+    """Allow one draining recording per camera and clip type, joined on stop."""
+
+    def __init__(self):
+        self.thread = None
+
+    def wait(self):
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+
+    def run(self, callback, *args, background=True, **kwargs):
+        self.wait()
+        if not background:
+            return callback(*args, **kwargs)
+
+        def finish():
+            try:
+                callback(*args, **kwargs)
+            except Exception:
+                logging.exception('Could not finalize recording')
+
+        self.thread = threading.Thread(target=finish, name='clip-finalizer', daemon=True)
+        self.thread.start()
+
+
 class AsyncPreRollWriter:
     """Write pre-roll off the capture thread; bound queued live-frame memory.
 
@@ -97,8 +124,7 @@ class AsyncPreRollWriter:
     The byte limit is per writer; a single oversized frame is allowed when empty.
     """
     def __init__(self, writer, preroll, trigger_time, fps,
-                 max_queue_bytes=24 * 1024 * 1024, max_frames=32, *, lead_seconds=None, exact_trigger=None):
-        import threading
+                 max_queue_bytes=24 * 1024 * 1024, max_frames=240, *, lead_seconds=None, exact_trigger=None):
         if max_queue_bytes <= 0 or max_frames <= 0:
             raise ValueError('invalid video write queue limits')
         self.writer = writer
@@ -161,8 +187,8 @@ class AsyncPreRollWriter:
                 raise RuntimeError('motion clip writer failed') from self.error
             if self.closed:
                 raise RuntimeError('motion clip writer is closed')
-            # Keep the fast path decode-free. Under load the bridge's immutable
-            # JPEG buys several seconds of buffering at the same memory limit.
+            # Raw frames hit the byte limit first. Compressed bridge frames
+            # can absorb a burst of up to 24 seconds at 10 fps within that cap.
             if self.queue and jpeg is not None:
                 frame = jpeg
             size = len(frame) if isinstance(frame, bytes) else int(frame.nbytes)

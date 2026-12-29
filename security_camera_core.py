@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from motion_difference import FrameDifferenceMotion
 from detector_geometry import capture_sar, load_profiles, preview_pixels, project_regions, StreamGeometry
-from motion_preroll import AsyncPreRollWriter, MotionPreRoll, recording_slots
+from motion_preroll import AsyncPreRollWriter, ClipFinalizer, MotionPreRoll, recording_slots
 from motion_shadow import MotionShadowComparison
 from motion_clip_metadata import start_metadata, update_metadata, finish_metadata, load_metadata
 from runtime_warnings import configure_runtime_warnings
@@ -699,6 +699,11 @@ def analyze_saved_clip_with_yolo(
     return ClipYoloAnalysis(None, detected_objects, annotated_output_path)
 
 
+def finish_motion_writer(writer, *args, **kwargs):
+    writer.release()
+    finalize_recorded_clip(*args, **kwargs)
+
+
 def finalize_recorded_clip(
     clip_path,
     source_name,
@@ -1139,6 +1144,7 @@ def run_detection(
     cap = None
     fps = 20
     writer = None
+    motion_finalizer = ClipFinalizer()
     active_clip_path = None
     active_clip_objects = set()
     active_clip_scenario_detector = None
@@ -1573,6 +1579,7 @@ def run_detection(
                 safe_window_title = safe_file_stem(window_title)
                 clip_prefix = "motion" if upload_on_motion else ("annotated_pending_scenario" if DETECT_DURING_RECORDING else "pending_scenario")
                 clip_path = motion_output_dir / f"{clip_prefix}_{safe_window_title}_{timestamp}.mp4"
+                motion_finalizer.wait()
                 raw_writer = create_video_writer(clip_path, fps, display_size)
                 writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps, lead_seconds=MOTION_PREROLL_SECONDS)
                 clip_path = writer.path
@@ -1735,12 +1742,12 @@ def run_detection(
                 )
 
                 if now >= clip_end_time:
-                    writer.release()
-                    if active_clip_path is not None:
-                        finalize_recorded_clip(
-                            active_clip_path,
-                            window_title,
-                            model,
+                    if active_clip_path is None:
+                        writer.release()
+                    else:
+                        motion_finalizer.run(
+                            finish_motion_writer, writer, active_clip_path, window_title, model,
+                            background=jpeg is not None,
                             trigger_id=active_trigger_id,
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
@@ -1773,6 +1780,7 @@ def run_detection(
                 object_recorder.stop()
             except Exception:
                 logging.exception('Could not close object clip for %s', window_title)
+        motion_finalizer.wait()
         if writer is not None:
             writer.release()
             if active_clip_path is not None:

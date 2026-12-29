@@ -92,3 +92,38 @@ class ContinuityTests(unittest.TestCase):
             unblock.set()
             writer.release()
         self.assertAlmostEqual(target.write.call_args.args[0].mean(), 130, delta=1)
+
+    def test_compressed_burst_and_background_close(self):
+        from motion_clip_metadata import load_metadata
+        detector = MagicMock()
+        detector.take.return_value = (1., 64, [('car', [1, 2, 3, 4], .8)],
+                                      image(10), {'full_frame_ran': True})
+        entered, release = threading.Event(), threading.Event()
+        target = MagicMock()
+        def stall(frame):
+            entered.set()
+            release.wait(3)
+        target.write.side_effect = stall
+        jpeg = cv2.imencode('.jpg', image(50))[1].tobytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target.path = Path(directory) / 'burst.mp4'
+            recorder = ObjectClipRecorder(detector, 'test', directory, lambda *args: target,
+                                          MagicMock(), MotionPreRoll(), 0, send_alerts=False)
+            try:
+                recorder.observe(image(10), 1., False, jpeg=jpeg)
+                detector.take.return_value = None
+                self.assertTrue(entered.wait(2))
+                writer = recorder.writer
+                for i in range(1, 201):
+                    recorder.observe(image(50), 1 + i/10, False, jpeg=jpeg)
+                self.assertIsNone(recorder.writer)
+                self.assertTrue(load_metadata(target.path)['recording'])
+                self.assertEqual(writer.skipped, 0)
+                self.assertLessEqual(writer.queued_bytes, writer.max_queue_bytes)
+                target.release.assert_not_called()
+            finally:
+                release.set()
+                recorder.stop()
+            target.release.assert_called_once()
+            self.assertFalse(load_metadata(target.path)['recording'])
+            self.assertEqual(target.write.call_count, 201)

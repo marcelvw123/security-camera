@@ -13,6 +13,7 @@ from arm_detector import Arm960, VEHICLES
 from detector_geometry import archive_record, preview_pixels, project_regions, resize_display
 from motion_view import MotionView
 from gate_view import GateView
+from motion_preroll import ClipFinalizer
 
 
 def live_model_path(root):
@@ -472,6 +473,7 @@ class ObjectClipRecorder:
         self.fps, self.seconds = fps, seconds
         self.preroll = preroll
         self.lead_seconds = lead_seconds
+        self.finalizer = ClipFinalizer()
         self.gate = ObjectGate()
         from alert_policy import AlertPolicy
         self.alert_policy = AlertPolicy()
@@ -553,6 +555,7 @@ class ObjectClipRecorder:
                     name = ''.join(c if c.isalnum() or c in '_-' else '_' for c in self.camera)
                     path = self.output_dir / f"object_{name}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
                     height, width = frame.shape[:2]
+                    self.finalizer.wait()
                     raw = self.writer_factory(path, self.fps, (width, height))
                     # Keep the lead-in relative to the detection, including time
                     # spent waiting for inference. Avoid encoding the whole history.
@@ -587,7 +590,7 @@ class ObjectClipRecorder:
             for _ in range(count):
                 self.writer.write(frame, jpeg=jpeg)
             if now >= self.end_time:
-                self.close()
+                self.close(background=jpeg is not None)
         return checked
 
     def save_evidence(self, frame, detections):
@@ -638,29 +641,33 @@ class ObjectClipRecorder:
             logging.exception('Could not save detection frame for %s', self.camera)
             return None
 
-    def close(self):
+    def close(self, *, background=False):
         if self.writer:
             writer, self.writer = self.writer, None
-            saved = False
-            try:
-                writer.release()
-                saved = True
-                logging.info('Object clip saved: %s', writer.path)
-            finally:
-                from motion_clip_metadata import finish_metadata, load_metadata
-                offset = getattr(writer, 'trigger_offset_seconds', None)
-                finish_metadata(writer.path, trigger_offset_seconds=offset,
-                                trigger_frame_index=round(offset * self.fps) if isinstance(offset, (float, int)) else None)
-                self.status_callback(False)
-            from object_alerts import alerts_enabled
-            if saved and self.send_alerts and alerts_enabled():
-                metadata = load_metadata(writer.path)
-                if metadata and metadata.get('alert_objects'):
-                    from object_alerts import queue_object_alert
-                    queue_object_alert(writer.path, self.alert_camera, metadata['alert_objects'])
+            self.finalizer.run(self._finish, writer, background=background)
+
+    def _finish(self, writer):
+        saved = False
+        try:
+            writer.release()
+            saved = True
+            logging.info('Object clip saved: %s', writer.path)
+        finally:
+            from motion_clip_metadata import finish_metadata, load_metadata
+            offset = getattr(writer, 'trigger_offset_seconds', None)
+            finish_metadata(writer.path, trigger_offset_seconds=offset,
+                            trigger_frame_index=round(offset * self.fps) if isinstance(offset, (float, int)) else None)
+            self.status_callback(False)
+        from object_alerts import alerts_enabled
+        if saved and self.send_alerts and alerts_enabled():
+            metadata = load_metadata(writer.path)
+            if metadata and metadata.get('alert_objects'):
+                from object_alerts import queue_object_alert
+                queue_object_alert(writer.path, self.alert_camera, metadata['alert_objects'])
 
     def stop(self):
         try:
+            self.finalizer.wait()
             self.close()
         finally:
             self.detector.remove(self.camera)
