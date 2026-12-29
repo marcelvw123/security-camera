@@ -21,3 +21,20 @@ Apply the API migration `sql/017_create_replay_scenarios.sql` before deploying t
 Seed SQL from an existing manifest with `python -m scripts.import_replay_scenarios tests/fixtures/replay_manifest.json`. The importer keeps existing cloud case IDs and uploads any local fixtures. The runner reads the shared suite by default. Use `--manifest` for an explicit local replay.
 
 In the Pi app, choose **Saved Media → Analyzed frames → Save to replay manifest**, confirm the recording time, and label objects in the admin Replay suite. Use **Refresh cases** in the dashboard to see new cases added from another device.
+
+## Per-stream detector views
+
+Keep DETECTOR_VIEW_PROFILES unset for the original full-frame detector. The previous experimental DVR_GATE_VIEW_CAMERA switch has been retired. The Arm960 worker can now use dynamic motion zoom on individually calibrated streams. See .env.example for the JSON format. Profiles load at worker startup.
+
+- Check the original stream's display geometry against a known reference, such as a front-facing square near the center of the image. The recorder's playback settings can stretch the preview. Confirm that the reference stays square. Check each stream independently.
+- Use display "metadata" only for a verified decoder. The display ratio equals decoded width divided by height times the sample aspect ratio. A forced display value such as "16:9" takes precedence over metadata. Never infer widescreen from a resolution alone.
+- Select the DVR hostname and port, selected source ID, feed role and decoded resolution. Use "direct" for the selected feed, including fallback while the paired feed reconnects. Use "paired" for its high-resolution companion, keeping the selected source ID. Paired JPEG feeds require an explicit ratio. Only pair full views of the same scene without different cropping. Review profiles when a DVR or camera is replaced.
+- Unconfigured streams, missing metadata in metadata mode, unsupported ratios outside 1.5–2.5, unsuitable motion and non-Arm backends retain native inference. Mirroring defaults to off. Validate against reviewed footage before opting in. This setting never changes alert boundaries.
+- Saved Media → Analyzed frames keeps the source PNG. Zoom layout reconstructs the combined input before contrast enhancement using the stored window and mirror setting. Save to replay manifest still exports the source PNG. A still alone cannot recreate motion history.
+
+
+**YOLO input** shows a PNG rendered from the normalized RGB tensor immediately before Arm inference. The image includes contrast adjustment, any mirroring, resizing and padding, with no annotations. The newest eight inputs across cameras stay in memory (about 21 MiB total) on compatible Arm runtimes. Refresh Analyzed frames if an input expires. Older source images, recordings and replay exports remain unchanged.
+
+## Time-limited comparison
+
+Run `python -m scripts.shadow_motion_view --camera manual:301 --size 960x1080 --display 16:9 --mirror --hours 24` in the Pi environment as a low-priority independent job. It only reads new archived samples for the selected local source ID. It stores paired detections and simulated priority events in a private local JSONL report under the user's state directory. It never submits live frames, updates zones, uploads media or sends alerts. Missing samples reset confirmation. Frame selection, exclusions and alert areas come from the original inference record. The report compares predictions, not ground truth. Review candidate-only and original-only events against footage before selecting a live profile.

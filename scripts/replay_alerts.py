@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import subprocess
+import sys
 import os
 from pathlib import Path
 import tempfile
@@ -149,7 +150,7 @@ def replay_storage(cases):
 
 def main():
     from functools import partial
-    from replay_object_checks import (available_replay_models, default_replay_model, load_replay_model,
+    from replay_object_checks import (ARM_MODEL, ARM_ENV, ARM_PYTHON, available_replay_models, default_replay_model, load_replay_model,
                                       predict_replay, replay_labeled_frame)
 
     models = available_replay_models()
@@ -162,6 +163,9 @@ def main():
     args = parser.parse_args()
     if args.model not in models:
         parser.error('The selected model is not installed')
+    if args.model == ARM_MODEL and sys.platform == 'darwin' and Path(sys.prefix).resolve() != ARM_ENV.resolve():
+        # Arm's Python bindings need Python 3.12+, separate from the Mac NCNN environment.
+        os.execv(str(ARM_PYTHON), [str(ARM_PYTHON), '-m', 'scripts.replay_alerts', *sys.argv[1:]])
     from app_config import load_dotenv
     from replay_scenarios_client import load_scenarios
     load_dotenv()
@@ -185,8 +189,9 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
-    import torch
-    torch.set_num_threads(2)
+    if args.model != ARM_MODEL:
+        import torch
+        torch.set_num_threads(2)
     predict = partial(predict_replay, key=args.model)
     model = None
     results = []

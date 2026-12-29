@@ -1,13 +1,21 @@
 """Evaluate human-labeled objects on exact replay images and selected clip frames."""
+from importlib.util import find_spec
+import json
 from pathlib import Path
+import sys
 import subprocess
 
 
 MODEL_ROOT = Path(__file__).resolve().parent / 'models'
 DEFAULT_MODEL = 'yolo26n-ncnn'
+ARM_MODEL = 'yolo26n-arm-960'
+ARM_ENV = MODEL_ROOT.parent / '.venv-arm960'
+ARM_LIBRARY = ARM_ENV / 'lib/libarm-yolo26n.dylib'
+ARM_PYTHON = ARM_ENV / 'bin/python'
 # Label, weights, inference size, confidence cutoff, and optional CLAHE clip limit.
 REPLAY_MODELS = {
     DEFAULT_MODEL: ('YOLO26n NCNN', 'yolo26n_ncnn_model', 960, .35, 3),
+    ARM_MODEL: ('YOLO26n Arm 960', 'yolo26n_arm_960', 960, .35, 3),
     'yolo26s-ncnn': ('YOLO26s NCNN', 'yolo26s_ncnn_model', 960, .15, 3),
     'yolo26s': ('YOLO26s PyTorch', 'yolo26s.pt', 960, .15, 3),
     'yolo26n': ('YOLO26n', 'yolo26n.pt', 640, .30, 0),
@@ -35,9 +43,30 @@ def model_available(path):
     return path.is_file()
 
 
+def arm_model_path():
+    root = ARM_ENV if sys.platform == 'darwin' else MODEL_ROOT
+    return root / REPLAY_MODELS[ARM_MODEL][1]
+
+
+def arm_available():
+    path = arm_model_path()
+    try:
+        manifest = json.loads((path / 'manifest.json').read_text())
+        if manifest['model']['input_shape'] != [1, 3, 960, 960]:
+            return False
+        if (path / 'model.bin').stat().st_size != manifest['artifact']['bytes']:
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if sys.platform == 'darwin':
+        return ARM_PYTHON.is_file() and ARM_LIBRARY.is_file() and any(
+            (ARM_ENV / 'lib').glob('python*/site-packages/arm_yolo26n/__init__.py'))
+    return sys.platform == 'linux' and find_spec('arm_yolo26n') is not None
+
+
 def available_replay_models():
     return {key: profile for key, profile in REPLAY_MODELS.items()
-            if model_available(MODEL_ROOT / profile[1])}
+            if (arm_available() if key == ARM_MODEL else model_available(MODEL_ROOT / profile[1]))}
 
 
 def default_replay_model(models):
@@ -49,6 +78,10 @@ def default_replay_model(models):
 
 
 def load_replay_model(key):
+    if key == ARM_MODEL:
+        # Replay must fail explicitly if Arm cannot load. A fallback would mislabel results.
+        from arm_detector import Arm960
+        return Arm960(arm_model_path(), runtime=ARM_LIBRARY if sys.platform == 'darwin' else None)
     from ultralytics import RTDETR, YOLO
 
     path = str(MODEL_ROOT / REPLAY_MODELS[key][1])
@@ -81,6 +114,8 @@ def merge_vehicle_predictions(predictions):
 def predict_replay(model, frame, key=DEFAULT_MODEL):
     import cv2
 
+    if key == ARM_MODEL:
+        return model.predict(frame)
     _, _, size, confidence, contrast = REPLAY_MODELS[key]
     if contrast:
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)

@@ -755,6 +755,37 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 "workers": APP_STATE.worker_summaries(),
                 "detector_queue": OBJECT_DETECTOR.queue_snapshot() if OBJECT_DETECTOR else None,
             })
+        if parsed.path.startswith("/api/detector/input/"):
+            import cv2
+            frame_id = parsed.path.rsplit("/", 1)[-1]
+            image = OBJECT_DETECTOR.input_preview(frame_id) if OBJECT_DETECTOR else None
+            if image is None:
+                return self.send_error(HTTPStatus.NOT_FOUND, "YOLO input has rotated out of memory")
+            ok, png = cv2.imencode(".png", image)
+            if not ok:
+                return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            return self.send_assessment_content(png.tobytes(), "image/png")
+        if parsed.path.startswith("/api/detector/view/"):
+            import cv2
+            from motion_view import build_canvas
+            name = parsed.path.rsplit("/", 1)[-1]
+            path = media_path_for_name("analyzed_frames", name)
+            if path is None:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            try:
+                view = json.loads(path.with_suffix(".json").read_text())["detector_view"]
+                if view["mode"] != "motion_zoom":
+                    return self.send_error(HTTPStatus.NOT_FOUND)
+                frame = cv2.imread(str(path))
+                canvas = build_canvas(frame, view["scene_height"], view["window_xywh"])
+                if view["mirror"]:
+                    canvas = cv2.flip(canvas, 1)
+                ok, png = cv2.imencode(".png", canvas)
+            except (OSError, KeyError, ValueError, TypeError, cv2.error):
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            if not ok:
+                return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            return self.send_assessment_content(png.tobytes(), "image/png")
         if parsed.path.startswith("/api/detector/frame/"):
             frame_id = parsed.path.rsplit("/", 1)[-1]
             frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
@@ -837,6 +868,12 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 start = page * 25
                 local_items = frames[start:start + 25]
                 has_more = start + 25 < len(frames)
+                if OBJECT_DETECTOR:
+                    available = OBJECT_DETECTOR.recent_input_ids()
+                    for item in local_items:
+                        frame_id = Path(item['name']).stem.rsplit('_', 1)[-1]
+                        if frame_id in available:
+                            item['input_url'] = '/api/detector/input/' + frame_id
             else:
                 local_items = list_saved_media(folder_key) if page == 0 else []
                 has_more = bool(archived and len(archived) == 100)
@@ -2165,6 +2202,8 @@ INDEX_HTML = r"""<!doctype html>
           ${item.archive_id ? `<div class="clip-meta">Cloud archive</div>` : ''}
           <div class="clip-actions">
             ${item.url.startsWith('/media/analyzed_frames/') ? `<button data-replay-frame="${escapeAttribute(item.name)}">Save to replay manifest</button>` : ''}
+            ${item.input_url ? `<a href="${escapeAttribute(item.input_url)}" target="_blank" rel="noreferrer" title="Actual model input rendered as an 8-bit PNG">YOLO input</a>` : ''}
+            ${item.frame_result?.detector_view?.mode === 'motion_zoom' ? `<a href="/api/detector/view/${encodeURIComponent(item.name)}" target="_blank" rel="noreferrer" title="Model input before contrast enhancement">Zoom layout</a>` : ''}
             <a href="${escapeAttribute(item.url)}" download>Download</a>
             <a href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open</a>
           </div>

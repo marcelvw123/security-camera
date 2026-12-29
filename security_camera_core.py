@@ -13,6 +13,7 @@ from typing import Optional, Set
 from urllib.parse import quote
 
 from motion_difference import FrameDifferenceMotion
+from detector_geometry import capture_sar, load_profiles, project_regions, resolve_view
 from motion_preroll import AsyncPreRollWriter, MotionPreRoll
 from motion_shadow import MotionShadowComparison
 from motion_clip_metadata import start_metadata, update_metadata, finish_metadata, load_metadata
@@ -1112,6 +1113,7 @@ def run_detection(
     motion_output_dir = Path(replay['motion_dir']) if replay else OUTPUT_DIR
     object_output_dir = Path(replay['object_dir']) if replay else OBJECT_OUTPUT_DIR
     motion_output_dir.mkdir(parents=True, exist_ok=True)
+    profiles = load_profiles() if object_detector is not None and not replay else {}
     replay_frame_number = 0
     replay_started = None
     replay_fps = None
@@ -1185,6 +1187,7 @@ def run_detection(
                     wait_before_reconnect(stop_requested)
                     continue
 
+                cached_views = {}
                 # A new stream needs a fresh background, including after reconnect.
                 motion_detector = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50, detectShadows=True)
                 preroll.clear()
@@ -1597,14 +1600,33 @@ def run_detection(
                     if exclusions and not replay:
                         instant_options["excluded_areas"] = exclusions
                     object_main_stream = object_main_stream_provider() if object_main_stream_provider else None
+                    if profiles and motion_detected:
+                        sar = capture_sar(cap)
+                        key = ('direct', frame.shape[:2], sar)
+                        if key not in cached_views:
+                            cached_views[key] = resolve_view(profiles, rtsp_url, object_source_id,
+                                                             'direct', frame.shape, sar)
+                        if cached_views[key]:
+                            instant_options['detector_view'] = cached_views[key]
                     if object_main_stream is not None:
                         if motion_detected:
                             sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
                             if sample is not None:
                                 sampled_at, captured_at, main_frame = sample
+                                main_options = dict(instant_options)
+                                main_options.pop('detector_view', None)
+                                main_boxes = project_regions(motion_boxes, frame.shape, main_frame.shape)
+                                if profiles:
+                                    # The encrypted paired main feed delivers JPEGs without SAR.
+                                    key = ('paired', main_frame.shape[:2])
+                                    if key not in cached_views:
+                                        cached_views[key] = resolve_view(profiles, rtsp_url, object_source_id,
+                                                                         'paired', main_frame.shape, None)
+                                    if cached_views[key]:
+                                        main_options['detector_view'] = cached_views[key]
                                 object_recorder.detector.submit(
-                                    object_recorder.camera, main_frame, sampled_at, motion_boxes,
-                                    captured_at=captured_at, **instant_options)
+                                    object_recorder.camera, main_frame, sampled_at, main_boxes,
+                                    captured_at=captured_at, **main_options)
                             elif not main_available:
                                 # Preserve live detection while the main stream starts or reconnects.
                                 object_recorder.detector.submit(
