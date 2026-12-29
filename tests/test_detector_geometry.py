@@ -20,7 +20,7 @@ class DetectorGeometryTests(unittest.TestCase):
                     self.key.replace('dvr-a', 'dvr-b'): {'display': '3:2'}}
         def resolve(url=self.url, role='direct', shape=self.shape):
             return resolve_view(profiles, url, 'manual:301', role, shape, None)
-        self.assertTrue(resolve()['mirror'])
+        self.assertFalse(resolve()['mirror'])
         self.assertEqual(resolve(self.url.replace('dvr-a', 'dvr-b'))['display_ratio'], 1.5)
         self.assertIsNone(resolve(self.url.replace('dvr-a', 'dvr-c')))
         self.assertIsNone(resolve(role='paired'))
@@ -58,20 +58,24 @@ class DetectorGeometryTests(unittest.TestCase):
             detector = SharedObjectDetector('unused')
         frame = np.zeros(self.shape, np.uint8)
         frame[:, 0:100] = 255
-        profile = {'display_ratio': 16/9, 'mirror': True}
+        profile = resolve_view({self.key: {'display': '16:9', 'mirror': True}},
+                               self.url, 'manual:301', 'direct', self.shape, None)
         boxes = [(5, 10, 20, 30)]
         detector.submit('a', frame, 1, boxes, detector_view=profile)
         detector.submit('b', frame, 1, boxes)
         self.assertIsNone(detector.pending['b'][-1])
         model = Mock()
-        model.predict.return_value = [dict(label='person', box=[440, 205, 460, 260], confidence=.8)]
+        model.predict.return_value = [dict(label='person', box=[500, 205, 520, 260], confidence=.8)]
         view = MotionView(model, boxes, detector.pending['a'][-1])
         _, result = process_detector_sample(view, frame, 'motion', boxes,
                                            '2026-12-28T21:56:42+02:00', [[.52, .46, .05, .07]])
         self.assertEqual(result['instant_people_by_area'][0][0]['box'], [500, 410, 520, 520])
         self.assertEqual(view.metadata['window_xywh'], (0, 0, 320, 267))
-        self.assertTrue(view.metadata['mirror'])
-        self.assertTrue(model.predict.call_args.args[0][0, -1].all())
+        self.assertFalse(view.metadata['mirror'])
+        canvas = model.predict.call_args.args[0]
+        for row in (0, 600):
+            self.assertTrue(canvas[row, 0].all())
+            self.assertFalse(canvas[row, -1].any())
         self.assertFalse(frame[0, -1].any())
         self.assertEqual(model.predict.call_count, 1)
 

@@ -64,7 +64,8 @@ def resolve_view(profiles, url, camera, role, shape, sar):
         # The two-panel layout was designed for wide feeds only.
         if not 1.5 <= dar <= 2.5:
             raise ValueError
-        return dict(display_ratio=float(dar), source=ratio, mirror=cfg.get('mirror', False),
+        # Preserve camera orientation even for profiles saved with the old mirror flag.
+        return dict(display_ratio=float(dar), source=ratio, mirror=False,
                     sample_aspect_ratio=str(sar) if sar else None)
     except (KeyError, ValueError, TypeError, AttributeError):
         logging.warning('Missing or unsupported detector geometry for %s, keeping native input', key)
