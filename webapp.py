@@ -755,6 +755,32 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
                 "workers": APP_STATE.worker_summaries(),
                 "detector_queue": OBJECT_DETECTOR.queue_snapshot() if OBJECT_DETECTOR else None,
             })
+        if parsed.path == "/api/detector/queue":
+            return self.send_json(OBJECT_DETECTOR.queue_snapshot() if OBJECT_DETECTOR else None)
+        if parsed.path.startswith("/api/detector/frame/"):
+            frame_id = parsed.path.rsplit("/", 1)[-1]
+            frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
+            if frame is None:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            import cv2
+            height, width = frame.shape[:2]
+            scale = min(1, 384 / max(width, height))
+            if scale < 1:
+                frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
+                                   interpolation=cv2.INTER_AREA)
+            ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if not ok:
+                return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(jpeg.nbytes))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(jpeg)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if parsed.path.startswith("/api/detector/input/"):
             import cv2
             frame_id = parsed.path.rsplit("/", 1)[-1]
@@ -786,30 +812,6 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             if not ok:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
             return self.send_assessment_content(png.tobytes(), "image/png")
-        if parsed.path.startswith("/api/detector/frame/"):
-            frame_id = parsed.path.rsplit("/", 1)[-1]
-            frame = OBJECT_DETECTOR.preview_frame(frame_id) if OBJECT_DETECTOR else None
-            if frame is None:
-                return self.send_error(HTTPStatus.NOT_FOUND)
-            import cv2
-            height, width = frame.shape[:2]
-            scale = min(1, 384 / max(width, height))
-            if scale < 1:
-                frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
-                                   interpolation=cv2.INTER_AREA)
-            ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            if not ok:
-                return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(jpeg.nbytes))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            try:
-                self.wfile.write(jpeg)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
         if parsed.path == "/api/diagnostics/export":
             try:
                 data = diagnostic_bundle()
@@ -1535,9 +1537,10 @@ INDEX_HTML = r"""<!doctype html>
     }
     .preview-statuses { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 8px; }
     .detector-queue progress:not([hidden]) { display: block; width: min(100%, 360px); margin: 6px 0; }
-    .detector-frames { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 0; list-style: none; }
-    .detector-frames li { overflow-wrap: anywhere; }
-    .detector-frames img { display: block; width: 100%; height: auto; background: #111923; }
+    .detector-frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; padding: 0; list-style: none; }
+    .detector-frames li { overflow-wrap: anywhere; max-width: 560px; }
+    .detector-frames li div { padding: 6px 0; font-size: 13px; font-weight: 600; }
+    .detector-frames img { display: block; width: 100%; height: auto; object-fit: contain; background: #111923; }
     .preview-badge { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 7px; border: 1px solid #dce4e9; border-radius: 5px; background: #f2f6f8; color: #52606d; font-size: 11px; line-height: 1.25; font-weight: 600; }
     .recording-indicator.active { border-color: #f3b9b3; background: #fff1ef; color: #b42318; }
     .recording-indicator.active::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: #d92d20; }
@@ -1844,12 +1847,8 @@ INDEX_HTML = r"""<!doctype html>
         <div id="sharedDetectorStatus" class="status" role="status">Loading…</div>
         <progress id="sharedDetectorFill" aria-label="Detector queue fill" hidden></progress>
         <div id="sharedDetectorCounts" class="status"></div>
-        <ol id="sharedDetectorWaiting"></ol>
-        <details id="sharedDetectorPreviews">
-          <summary>Detector frames</summary>
-          <p class="status">Motion-triggered detection checks the full frame.</p>
-          <ul id="sharedDetectorFrames" class="detector-frames"></ul>
-        </details>
+        <h3>Detector frames</h3>
+        <ul id="sharedDetectorFrames" class="detector-frames"></ul>
       </section>
 
       <section>
@@ -2733,62 +2732,88 @@ INDEX_HTML = r"""<!doctype html>
       const status = $("sharedDetectorStatus");
       const meter = $("sharedDetectorFill");
       const counts = $("sharedDetectorCounts");
-      const waiting = $("sharedDetectorWaiting");
-      const previews = $("sharedDetectorPreviews");
       const frames = $("sharedDetectorFrames");
       meter.hidden = !queue;
       if (!queue) {
         status.textContent = "Detector status unavailable.";
         counts.textContent = "";
-        waiting.replaceChildren();
         frames.replaceChildren();
         return;
       }
       const labels = new Map(workers.map(worker => [worker.source_id, worker.label]));
-      const name = camera => labels.get(camera) || "Clip test";
+      const name = camera => labels.get(camera) || camera || "Clip test";
       status.textContent = queue.processing_camera
         ? `Analyzing ${name(queue.processing_camera)} · ${queue.processing_seconds.toFixed(1)}s`
         : (queue.status === "ready" ? "Detector idle" : `Detector: ${queue.status}`);
       meter.max = queue.capacity;
       meter.value = queue.waiting.length;
-      counts.textContent = `${queue.waiting.length}/${queue.capacity} waiting · ${queue.dropped} dropped`;
-      waiting.replaceChildren(...queue.waiting.map(frame => {
-        const row = document.createElement("li");
-        row.textContent = `${name(frame.camera)} · Locked · waiting ${frame.seconds.toFixed(1)}s`;
-        return row;
-      }));
-      if (!previews.open) return;
-      const images = new Map(Array.from(frames.querySelectorAll("img"), img => [img.dataset.frameId, img]));
-      const entries = queue.waiting.map(frame => [frame.frame_id, name(frame.camera), `Locked · waiting ${frame.seconds.toFixed(1)}s`]);
-      if (queue.processing_frame_id) entries.unshift([queue.processing_frame_id, name(queue.processing_camera), "Analyzing"]);
+      counts.textContent = `Waiting in queue · ${queue.waiting.length} / ${queue.capacity}   |   Queue drops since startup · ${queue.dropped}`;
+      const entries = [];
+      if (queue.processing_frame_id && queue.processing_input_ready) {
+        entries.push([queue.processing_frame_id, name(queue.processing_camera), "Analyzing · YOLO input"]);
+      }
+      for (const frame of queue.waiting) {
+        entries.push([frame.frame_id, name(frame.camera), `Queued · original frame · ${frame.seconds.toFixed(1)}s`, true]);
+      }
       const last = queue.last_processed;
       if (last) {
         const result = last.failed ? "Analysis failed" : (last.labels.join(", ") || "No objects detected");
-        entries.push([last.frame_id, name(last.camera), `Last processed · ${result}`]);
+        entries.push([last.input_ready ? last.frame_id : null, name(last.camera), `Last processed${last.input_ready ? " · YOLO input" : ""} · ${result}`]);
       }
-      frames.replaceChildren(...entries.map(([id, camera, detail]) => {
-        const row = document.createElement("li");
-        const caption = document.createElement("div");
-        caption.textContent = `${camera} · ${detail}`;
-        if (id) {
-          const image = images.get(id) || document.createElement("img");
-          if (!image.dataset.frameId) {
-            image.dataset.frameId = id;
-            image.alt = "Frame no longer available";
-            image.src = `/api/detector/frame/${encodeURIComponent(id)}`;
+      if (!entries.length) {
+        frames.textContent = queue.processing_camera ? "Preparing detector input…" : "Waiting for the first detector input.";
+        return;
+      }
+      const previous = new Map(Array.from(frames.children, el => [el.dataset.frameId, el]));
+      const rows = entries.map(([id, camera, detail, queued]) => {
+        // A queued original and its eventual tensor share a frame ID, but never an image.
+        const kind = queued ? "frame" : "input";
+        const key = `${kind}/${id}`;
+        const row = previous.get(key) || document.createElement("li");
+        if (!row.dataset.frameId) {
+          if (id) {
+            row.dataset.frameId = key;
+            const image = document.createElement("img");
+            image.alt = queued ? `Queued original for ${camera}` : `YOLO input for ${camera}`;
+            image.loading = "lazy";
+            image.onerror = () => image.replaceWith(queued ? "Frame left the queue" : "Detector input unavailable");
+            image.src = `/api/detector/${kind}/${encodeURIComponent(id)}`;
+            row.append(image);
           }
-          row.append(image);
+          row.append(document.createElement("div"));
         }
-        row.append(caption);
+        row.lastElementChild.textContent = `${camera} · ${detail}${id ? "" : " · Detector input unavailable"}`;
         return row;
-      }));
+      });
+      if (frames.children.length !== rows.length || rows.some((row, i) => frames.children[i] !== row)) {
+        frames.replaceChildren(...rows);
+      }
+    }
+
+    let detectorVisible = false;
+    let detectorWorkers = [];
+    let detectorBusy = false;
+    async function pollDetectorInput() {
+      if (!detectorVisible || document.hidden || detectorBusy) return;
+      detectorBusy = true;
+      try {
+        const response = await fetch("/api/detector/queue", {cache: "no-store"});
+        if (!response.ok) throw new Error("Detector unavailable");
+        const queue = await response.json();
+        if (detectorVisible) renderDetectorQueue(queue, detectorWorkers);
+      } catch {
+        if (detectorVisible) renderDetectorQueue(null, []);
+      } finally {
+        detectorBusy = false;
+      }
     }
 
     async function pollWorkers() {
       try {
         const response = await fetch("/api/workers");
         const data = await response.json();
-        renderDetectorQueue(data.detector_queue, data.workers);
+        detectorWorkers = data.workers;
+        if (!("IntersectionObserver" in window)) renderDetectorQueue(data.detector_queue, data.workers);
         const activeIds = new Set(data.workers.map((worker) => worker.source_id));
         const cameraSelect = $("clipTestCamera");
         const selectedCamera = cameraSelect.value;
@@ -3147,10 +3172,11 @@ INDEX_HTML = r"""<!doctype html>
     setInterval(pollHealth, 10000);
     setInterval(pollWorkers, 3000);
     setInterval(updateMotionCooldowns, 1000);
-    $("sharedDetectorPreviews").addEventListener("toggle", event => {
-      if (event.currentTarget.open) pollWorkers();
-      else $("sharedDetectorFrames").replaceChildren();
-    });
+    if ("IntersectionObserver" in window) new IntersectionObserver(([entry]) => {
+      detectorVisible = entry.isIntersecting;
+      if (detectorVisible) pollDetectorInput();
+    }).observe($("sharedDetectorFrames").parentElement);
+    setInterval(pollDetectorInput, 400);
     setInterval(loadLogs, 3000);
   </script>
 </body>

@@ -154,10 +154,12 @@ class SharedObjectDetector:
                 'processing_seconds': (round(now - self.processing_started, 1)
                                        if self.processing_started is not None else None),
                 'processing_frame_id': self.processing_sample[0] if self.processing_sample else None,
+                'processing_input_ready': bool(self.processing_sample and self.processing_sample[0] in self.input_previews),
                 'waiting': [{'camera': camera, 'frame_id': sample[7], 'seconds': round(now - sample[8], 1)}
                             for camera, sample in self.pending.items()],
                 'last_processed': ({'frame_id': self.last_processed[0], 'camera': self.last_processed[1],
-                                    'labels': self.last_processed[3], 'failed': self.last_processed[4]}
+                                    'labels': self.last_processed[3], 'failed': self.last_processed[4],
+                                    'input_ready': self.last_processed[0] in self.input_previews}
                                    if self.last_processed else None),
                 'capacity': self.QUEUE_CAPACITY,
                 'dropped': self.dropped,
@@ -170,6 +172,12 @@ class SharedObjectDetector:
     def input_preview(self, frame_id):
         with self.condition:
             return self.input_previews.get(frame_id)
+
+    def _capture_processing_input(self, image):
+        # Arm calls synchronously after preprocessing and before inference.
+        with self.condition:
+            if self.processing_sample is not None:
+                self._remember_input(self.processing_sample[0], image)
 
     def _remember_input(self, frame_id, image):
         # Eight 960x960 BGR frames occupy about 21 MiB. Never write these to SD.
@@ -216,8 +224,9 @@ class SharedObjectDetector:
             from analyzed_frames import AnalyzedFrames
             archive = (AnalyzedFrames(Path.home() / 'SecurityCamera' / 'analyzed_frames')
                        if self.archive_frames else None)
-            if archive is not None and isinstance(model, Arm960):
+            if isinstance(model, Arm960):
                 model.preview_enabled = model._can_preview
+                model.on_input = self._capture_processing_input
             self.status = 'ready'
             while True:
                 with self.condition:
@@ -238,8 +247,6 @@ class SharedObjectDetector:
                     detections, crop_result = [], {'motion_regions': regions,
                                                   'error': 'motion-gated inference failed'}
                 if archive is not None:
-                    if isinstance(model, Arm960) and not crop_result.get('error') and model.last_input is not None:
-                        self._remember_input(frame_id, model.last_input)
                     archive.submit(camera, frame_id, frame, {
                         'captured_at': captured_at,
                         'source_id': camera,

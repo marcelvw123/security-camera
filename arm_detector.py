@@ -16,6 +16,7 @@ class Arm960:
         options = {'runtime': runtime} if runtime is not None else {}
         self.detector = Yolo26Detector(model=path, config=DetectorConfig(confidence=.35, multi_label=False), **options)
         self.preview_enabled = False
+        self.on_input = None
         self.last_input = None
         try:
             self._can_preview = (hasattr(self.detector, '_input_tensor') and
@@ -33,6 +34,8 @@ class Arm960:
                 raise ValueError('Unexpected Arm input shape')
             self.last_input = cv2.merge([cv2.convertScaleAbs(channel, alpha=255)
                                          for channel in tensor[0, ::-1]])
+            if self.on_input is not None:
+                self.on_input(self.last_input)
         except Exception:
             self._can_preview = False
             logging.exception('Disabling Arm input preview, continuing inference')
