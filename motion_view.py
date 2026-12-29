@@ -120,6 +120,8 @@ class MotionView:
     def predict(self, frame):
         height, width = frame.shape[:2]
         ratio = self.view['display_ratio']
+        if not 1.5 <= ratio <= 2.5:
+            return self.model.predict(frame)
         scene_height = round(960/ratio)
         window = motion_window(self.regions, width, height, scene_height)
         if window is None:

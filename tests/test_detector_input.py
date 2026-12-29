@@ -84,5 +84,5 @@ class DetectorInputTests(unittest.TestCase):
         detector.last_processed = ('in-flight', 'camera', original, [], False)
         self.assertTrue(detector.queue_snapshot()['last_processed']['input_ready'])
         self.assertNotIn('sharedDetectorPreviews', webapp.INDEX_HTML)
-        self.assertIn('Queued · original frame', webapp.INDEX_HTML)
+        self.assertIn('Queued · camera frame', webapp.INDEX_HTML)
         self.assertIn('Analyzing · YOLO input', webapp.INDEX_HTML)

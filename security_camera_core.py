@@ -13,7 +13,7 @@ from typing import Optional, Set
 from urllib.parse import quote
 
 from motion_difference import FrameDifferenceMotion
-from detector_geometry import capture_sar, load_profiles, project_regions, resolve_view
+from detector_geometry import capture_sar, load_profiles, project_regions, StreamGeometry
 from motion_preroll import AsyncPreRollWriter, MotionPreRoll
 from motion_shadow import MotionShadowComparison
 from motion_clip_metadata import start_metadata, update_metadata, finish_metadata, load_metadata
@@ -876,10 +876,23 @@ def emit_preview_frame(frame, frame_callback):
     if should_emit is not None and not should_emit():
         return
 
+    if frame.shape[1] > 960:
+        frame = cv2.resize(frame, (960, round(frame.shape[0]*960/frame.shape[1])), interpolation=cv2.INTER_AREA)
     encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_PREVIEW_QUALITY]
     encoded, buffer = cv2.imencode(".jpg", frame, encode_params)
     if encoded:
         frame_callback(buffer.tobytes())
+
+
+def display_motion(frame, source_shape, detector, config, exclusions):
+    """Bound background model memory and keep area thresholds in decoded pixel units."""
+    height, width = frame.shape[:2]
+    scale = min(1., 960 / width)
+    small = cv2.resize(frame, (960, round(height * scale)), interpolation=cv2.INTER_AREA) if scale < 1 else frame
+    area_scale = small.shape[0] * small.shape[1] / (source_shape[0] * source_shape[1])
+    adjusted = MotionSensitivityConfig(config.level, max(1, round(config.min_motion_area * area_scale)))
+    boxes = detect_motion(small, detector, adjusted, exclusions)
+    return [tuple(round(n) for n in box) for box in project_regions(boxes, small.shape, frame.shape)]
 
 
 def detect_motion(frame, motion_detector, sensitivity_config=None, exclusions=None):
@@ -1113,7 +1126,7 @@ def run_detection(
     motion_output_dir = Path(replay['motion_dir']) if replay else OUTPUT_DIR
     object_output_dir = Path(replay['object_dir']) if replay else OBJECT_OUTPUT_DIR
     motion_output_dir.mkdir(parents=True, exist_ok=True)
-    profiles = load_profiles() if object_detector is not None and not replay else {}
+    profiles = load_profiles() if not replay else {}
     replay_frame_number = 0
     replay_started = None
     replay_fps = None
@@ -1187,7 +1200,8 @@ def run_detection(
                     wait_before_reconnect(stop_requested)
                     continue
 
-                cached_views = {}
+                direct = StreamGeometry(profiles, rtsp_url, object_source_id or window_title, 'direct')
+                paired = StreamGeometry(profiles, rtsp_url, object_source_id or window_title, 'paired')
                 # A new stream needs a fresh background, including after reconnect.
                 motion_detector = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50, detectShadows=True)
                 preroll.clear()
@@ -1349,6 +1363,9 @@ def run_detection(
                 continue
 
             consecutive_read_failures = 0
+            source = frame
+            if not replay:
+                frame = direct.normalize(source, capture_sar(cap))
             replay_capture_at = None
             if replay:
                 from datetime import timedelta
@@ -1374,7 +1391,7 @@ def run_detection(
             matched_objects = set()
             relevant_objects = set()
             detected_object_names = []
-            annotated_frame = frame.copy()
+            annotated_frame = frame
 
             if not skip_detection_for_recording and detection_due:
                 next_detection_time = loop_now + DETECTION_INTERVAL_SECONDS
@@ -1389,7 +1406,10 @@ def run_detection(
                     exclusions = exclusions_provider()
                     if difference is not None:
                         difference.exclusions = exclusions
-                raw_boxes = detect_motion(frame, motion_detector, sensitivity_config, exclusions) if exclusions else detect_motion(frame, motion_detector, sensitivity_config)
+                if source is frame:
+                    raw_boxes = detect_motion(frame, motion_detector, sensitivity_config, exclusions) if exclusions else detect_motion(frame, motion_detector, sensitivity_config)
+                else:
+                    raw_boxes = display_motion(frame, source.shape, motion_detector, sensitivity_config, exclusions)
                 motion_boxes = raw_boxes
                 if difference is not None:
                     try:
@@ -1474,7 +1494,8 @@ def run_detection(
                 last_overlay_motion_boxes = list(motion_boxes)
                 last_overlay_motion_detected = motion_detected
 
-            if not skip_detection_for_recording:
+            if not skip_detection_for_recording and (frame_count + 1) % PREVIEW_EVERY_N_FRAMES == 0:
+                annotated_frame = annotated_frame.copy()
                 draw_motion_boxes(annotated_frame, last_overlay_motion_boxes)
                 draw_detection_status(
                     annotated_frame,
@@ -1549,8 +1570,7 @@ def run_detection(
                 next_recording_space_check = clip_start_time + 5.0
                 next_clip_frame_time = clip_start_time
                 last_recording_progress_second = -1
-                last_recording_frame = frame.copy()
-                last_recording_raw_frame = frame.copy()
+                last_recording_frame = last_recording_raw_frame = frame
                 log_trigger_step(
                     active_trigger_id,
                     "MOTION_CLIP_RECORDING_STARTED" if upload_on_motion else "STEP_4_CLIP_RECORDING_STARTED",
@@ -1600,30 +1620,24 @@ def run_detection(
                     if exclusions and not replay:
                         instant_options["excluded_areas"] = exclusions
                     object_main_stream = object_main_stream_provider() if object_main_stream_provider else None
-                    if profiles and motion_detected:
-                        sar = capture_sar(cap)
-                        key = ('direct', frame.shape[:2], sar)
-                        if key not in cached_views:
-                            cached_views[key] = resolve_view(profiles, rtsp_url, object_source_id,
-                                                             'direct', frame.shape, sar)
-                        if cached_views[key]:
-                            instant_options['detector_view'] = cached_views[key]
+                    if motion_detected and direct.view:
+                        instant_options['detector_view'] = direct.view
+                        if source is not frame:
+                            instant_options['source_frame'] = source
                     if object_main_stream is not None:
                         if motion_detected:
                             sample, main_available = object_main_stream.sample_for_motion(time.monotonic())
                             if sample is not None:
-                                sampled_at, captured_at, main_frame = sample
+                                sampled_at, captured_at, main_source, main_sar = sample
+                                main_frame = paired.normalize(main_source, main_sar)
                                 main_options = dict(instant_options)
                                 main_options.pop('detector_view', None)
+                                main_options.pop('source_frame', None)
+                                if paired.view:
+                                    main_options['detector_view'] = paired.view
+                                if main_source is not main_frame:
+                                    main_options['source_frame'] = main_source
                                 main_boxes = project_regions(motion_boxes, frame.shape, main_frame.shape)
-                                if profiles:
-                                    # The encrypted paired main feed delivers JPEGs without SAR.
-                                    key = ('paired', main_frame.shape[:2])
-                                    if key not in cached_views:
-                                        cached_views[key] = resolve_view(profiles, rtsp_url, object_source_id,
-                                                                         'paired', main_frame.shape, None)
-                                    if cached_views[key]:
-                                        main_options['detector_view'] = cached_views[key]
                                 object_recorder.detector.submit(
                                     object_recorder.camera, main_frame, sampled_at, main_boxes,
                                     captured_at=captured_at, **main_options)
@@ -1674,8 +1688,7 @@ def run_detection(
                         clip_end_time = min(clip_end_time, loop_now)
 
             if writer is not None:
-                last_recording_frame = frame.copy()
-                last_recording_raw_frame = frame.copy()
+                last_recording_frame = last_recording_raw_frame = frame
                 now = time.monotonic()
                 next_clip_frame_time = write_recording_frames_until(
                     writer,

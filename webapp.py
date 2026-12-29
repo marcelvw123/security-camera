@@ -791,7 +791,8 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             if not ok:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
             return self.send_assessment_content(png.tobytes(), "image/png")
-        if parsed.path.startswith("/api/detector/view/"):
+        if parsed.path.startswith(("/api/detector/view/", "/api/detector/display/")):
+            from detector_geometry import resize_display
             import cv2
             from motion_view import build_canvas
             name = parsed.path.rsplit("/", 1)[-1]
@@ -799,13 +800,20 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             if path is None:
                 return self.send_error(HTTPStatus.NOT_FOUND)
             try:
-                view = json.loads(path.with_suffix(".json").read_text())["detector_view"]
-                if view["mode"] != "motion_zoom":
-                    return self.send_error(HTTPStatus.NOT_FOUND)
+                record = json.loads(path.with_suffix(".json").read_text())
                 frame = cv2.imread(str(path))
-                canvas = build_canvas(frame, view["scene_height"], view["window_xywh"])
-                if view["mirror"]:
-                    canvas = cv2.flip(canvas, 1)
+                if frame is None:
+                    return self.send_error(HTTPStatus.NOT_FOUND)
+                if "display_size" in record:
+                    frame = resize_display(frame, record["display_size"])
+                canvas = frame
+                if parsed.path.startswith("/api/detector/view/"):
+                    view = record["detector_view"]
+                    if view["mode"] != "motion_zoom":
+                        return self.send_error(HTTPStatus.NOT_FOUND)
+                    canvas = build_canvas(frame, view["scene_height"], view["window_xywh"])
+                    if view["mirror"]:
+                        canvas = cv2.flip(canvas, 1)
                 ok, png = cv2.imencode(".png", canvas)
             except (OSError, KeyError, ValueError, TypeError, cv2.error):
                 return self.send_error(HTTPStatus.NOT_FOUND)
@@ -1608,7 +1616,7 @@ INDEX_HTML = r"""<!doctype html>
     .preview-item img {
       display: block;
       width: 100%;
-      aspect-ratio: 4 / 3;
+      height: auto;
       object-fit: contain;
       background: #101820;
       border-radius: 6px;
@@ -2204,7 +2212,7 @@ INDEX_HTML = r"""<!doctype html>
             ${item.input_url ? `<a href="${escapeAttribute(item.input_url)}" target="_blank" rel="noreferrer" title="Actual model input rendered as an 8-bit PNG">YOLO input</a>` : ''}
             ${item.frame_result?.detector_view?.mode === 'motion_zoom' ? `<a href="/api/detector/view/${encodeURIComponent(item.name)}" target="_blank" rel="noreferrer" title="Model input before contrast enhancement">Zoom layout</a>` : ''}
             <a href="${escapeAttribute(item.url)}" download>Download</a>
-            <a href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open</a>
+            <a href="${escapeAttribute(displayUrl(item))}" target="_blank" rel="noreferrer">Open</a>
           </div>
           ${(item.evidence || []).length ? `<details class="evidence-details"><summary>Detection images (${item.evidence.length})</summary><div class="clip-actions">${item.evidence.map((frame, index) => `<a href="${escapeAttribute(frame.url)}" target="_blank" rel="noreferrer">Detection image ${index + 1}</a>`).join('')}</div></details>` : ''}
         </div>
@@ -2213,6 +2221,11 @@ INDEX_HTML = r"""<!doctype html>
       if (state.archiveUnavailable) {
         list.insertAdjacentHTML("afterbegin", '<div class="status">Cloud archive is temporarily unavailable; showing local media.</div>');
       }
+    }
+
+    function displayUrl(item) {
+      return item.frame_result?.display_size && item.url.startsWith("/media/analyzed_frames/")
+        ? "/api/detector/display/" + encodeURIComponent(item.name) : item.url;
     }
 
     function mediaPreviewHtml(item) {
@@ -2226,7 +2239,7 @@ INDEX_HTML = r"""<!doctype html>
         const labels = [...counts].map(([label, count]) => count > 1 ? `${label} ×${count}` : label);
         const summary = !result ? "Result unavailable" : result.failed ? "Inference failed"
           : labels.join(", ") || "No objects detected";
-        return `<a class="frame-thumbnail" href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer"><img src="${escapeAttribute(item.url)}" loading="lazy" alt="">
+        return `<a class="frame-thumbnail" href="${escapeAttribute(displayUrl(item))}" target="_blank" rel="noreferrer"><img src="${escapeAttribute(displayUrl(item))}" loading="lazy" alt="">
           ${isAnalyzed ? `<span class="frame-result">${escapeHtml(summary)}</span>` : ""}</a>`;
       }
       return `<a class="video-placeholder" href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open Video</a>`;
@@ -2753,7 +2766,7 @@ INDEX_HTML = r"""<!doctype html>
         entries.push([queue.processing_frame_id, name(queue.processing_camera), "Analyzing · YOLO input"]);
       }
       for (const frame of queue.waiting) {
-        entries.push([frame.frame_id, name(frame.camera), `Queued · original frame · ${frame.seconds.toFixed(1)}s`, true]);
+        entries.push([frame.frame_id, name(frame.camera), `Queued · camera frame · ${frame.seconds.toFixed(1)}s`, true]);
       }
       const last = queue.last_processed;
       if (last) {

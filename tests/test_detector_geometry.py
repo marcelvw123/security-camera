@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from detector_geometry import capture_sar, load_profiles, project_regions, resolve_view, stream_key
+from detector_geometry import StreamGeometry, archive_record, capture_sar, load_profiles, project_regions, resolve_view, stream_key
 from motion_view import MotionView
 from object_detection import SharedObjectDetector, process_detector_sample
 
@@ -26,7 +26,7 @@ class DetectorGeometryTests(unittest.TestCase):
         self.assertIsNone(resolve(role='paired'))
         self.assertIsNone(resolve(shape=(544, 480, 3)))
 
-    def test_only_trust_metadata_on_configured_streams(self):
+    def test_explicit_metadata_and_invalid_profiles(self):
         cap = Mock()
         cap.get.side_effect = [2., 1., 0., 0.]
         sar = capture_sar(cap)
@@ -38,10 +38,71 @@ class DetectorGeometryTests(unittest.TestCase):
         self.assertIsNone(resolve({'display': 'metadata'}, None))
         self.assertIsNone(resolve({'display': 'metadata'}, Fraction(1, 1)))
         self.assertIsNone(resolve(None))
-        for cfg in [{'display': '4:3'}, {'display': '16:0'}, {'display': '16:9', 'mirror': 'false'}]:
+        for cfg in [{'display': '4:0'}, {'display': '16:0'}, {'display': '16:9', 'mirror': 'false'}]:
             self.assertIsNone(resolve(cfg))
         with patch.dict('os.environ', DETECTOR_VIEW_PROFILES='broken'):
             self.assertEqual(load_profiles(), {})
+
+    def test_decoded_dimensions_alone_do_not_select_a_ratio(self):
+        frame = np.zeros(self.shape, np.uint8)
+        direct = StreamGeometry({}, self.url, 'manual:301', 'direct')
+        for sar in (None, Fraction(1), Fraction(90)):
+            self.assertIs(direct.normalize(frame, sar), frame)
+        self.assertEqual(direct.normalize(frame, Fraction(2)).shape, (1080, 1920, 3))
+        self.assertIs(direct.normalize(frame), frame)
+        pal = np.zeros((576, 720, 3), np.uint8)
+        self.assertEqual(direct.normalize(pal, Fraction(16, 15)).shape, (576, 768, 3))
+        self.assertEqual(direct.normalize(pal, Fraction(64, 45)).shape, (576, 1024, 3))
+
+    def test_camera_override_beats_wrong_metadata_and_does_not_leak(self):
+        profiles = {self.key: {'display': '4:3'}}
+        frame = np.zeros(self.shape, np.uint8)
+        direct = StreamGeometry(profiles, self.url, 'manual:301', 'direct')
+        corrected = direct.normalize(frame, Fraction(2))
+        self.assertEqual(corrected.shape, (1080, 1440, 3))
+        self.assertIs(direct.normalize(corrected), corrected)
+        for camera, role in [('manual:301', 'paired'), ('manual:101', 'direct')]:
+            other = StreamGeometry(profiles, self.url, camera, role)
+            self.assertIs(other.normalize(frame), frame)
+        native = StreamGeometry({self.key: {'display': 'native'}}, self.url, 'manual:301', 'direct')
+        self.assertIs(native.normalize(frame, Fraction(2)), frame)
+
+    def test_encrypted_bridge_sar_is_per_image(self):
+        from hikvision_capture import bridge_sar
+        jpeg = bytes.fromhex('ffd8ffe000104a46494600010200000200010000')
+        self.assertEqual(bridge_sar(jpeg), (2, 1))
+        self.assertEqual(bridge_sar(jpeg[:13] + bytes([1]) + jpeg[14:]), (0, 0))
+        self.assertEqual(bridge_sar(jpeg[:14]), (0, 0))
+
+    def test_original_coordinates_and_normalized_zoom_reconstruction(self):
+        import cv2
+        import json
+        import tempfile
+        from pathlib import Path
+        import webapp
+        original = np.random.default_rng(5).integers(0, 256, size=self.shape, dtype=np.uint8)
+        resolver = StreamGeometry({}, self.url, 'manual:301', 'direct')
+        frame = resolver.normalize(original, Fraction(2))
+        model = Mock()
+        model.predict.return_value = []
+        regions = [(500, 468, 152, 40)]
+        view = MotionView(model, regions, resolver.view)
+        view.predict(frame)
+        record = archive_record(dict(detector_view=view.metadata, motion_regions=regions,
+                                detections=[dict(label='car', box=[550, 430, 620, 480])]), frame, original)
+        self.assertEqual(record['detections'][0]['box'], [275, 430, 310, 480])
+        self.assertEqual(record['motion_regions'], [(250, 468, 76, 40)])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame_test.png'
+            self.assertTrue(cv2.imwrite(str(path), original))
+            path.with_suffix('.json').write_text(json.dumps(record))
+            for endpoint, expected in [('display', frame), ('view', model.predict.call_args.args[0])]:
+                handler = Mock(path=f'/api/detector/{endpoint}/frame_test.png')
+                with patch.object(webapp, 'media_path_for_name', return_value=path):
+                    webapp.SecurityCameraWebHandler.do_GET(handler)
+                data, _ = handler.send_assessment_content.call_args.args
+                np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(data, np.uint8), 1), expected)
+            np.testing.assert_array_equal(cv2.imread(str(path)), original)
 
     def test_paired_motion_and_native_fallback(self):
         boxes = project_regions([(5, 10, 20, 30)], (540, 480, 3), self.shape)
@@ -103,3 +164,41 @@ class DetectorGeometryTests(unittest.TestCase):
             preview = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
             np.testing.assert_array_equal(preview, model.predict.call_args.args[0])
             np.testing.assert_array_equal(cv2.imread(str(path)), frame)
+
+    def test_live_capture_normalizes_once_before_motion_recording_and_preview(self):
+        import cv2
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        import security_camera_core as core
+
+        raw = np.zeros(self.shape, np.uint8)
+        cap = MagicMock()
+        cap.read.return_value = (True, raw)
+        cap.get.return_value = 20
+        recorder = MagicMock()
+        recorder.observe.return_value = []
+        output = []
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(core, 'OUTPUT_DIR', Path(folder)), \
+             patch.object(core, 'open_rtsp_capture', return_value=cap), \
+             patch.object(core, 'load_profiles', return_value={self.key: {'display': '16:9'}}), \
+             patch.object(core, 'PREVIEW_EVERY_N_FRAMES', 1), \
+             patch.object(core, 'MOTION_WARMUP_SECONDS', 0), \
+             patch.object(core, 'MOTION_MAX_CLIPS', 0), \
+             patch.object(core, 'MotionPreRoll') as buffer, \
+             patch.object(core, 'detect_motion', return_value=[(250, 234, 76, 20)]) as detect, \
+             patch('object_detection.ObjectClipRecorder', return_value=recorder):
+            core.run_detection(self.url, 'cam', set(), lambda: bool(output), output.append,
+                               object_detector=MagicMock(), object_source_id='manual:301',
+                               motion_algorithm='background')
+        frame = recorder.observe.call_args.args[0]
+        self.assertIs(frame, buffer.return_value.add.call_args.args[1])
+        self.assertEqual(frame.shape, (1080, 1920, 3))
+        self.assertIs(recorder.observe.call_args.kwargs['source_frame'], raw)
+        self.assertEqual(recorder.observe.call_args.args[3], [(500, 468, 152, 40)])
+        self.assertEqual(detect.call_args.args[0].shape, (540, 960, 3))
+        self.assertEqual(detect.call_args.args[2].min_motion_area, 500)
+        self.assertEqual(cv2.imdecode(np.frombuffer(output[0], np.uint8), 1).shape, (540, 960, 3))
+        self.assertFalse(raw.any())
+        self.assertFalse(frame.any())

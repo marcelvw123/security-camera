@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arm_detector import Arm960, VEHICLES
+from detector_geometry import archive_record
 from motion_view import MotionView
 from gate_view import GateView
 
@@ -117,17 +118,17 @@ class SharedObjectDetector:
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
-    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, *, excluded_areas=(), detector_view=None):
+    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, *, excluded_areas=(), detector_view=None, source_frame=None):
         if not motion_boxes:
             return
         return self._enqueue(camera, frame, timestamp, motion_boxes,
-                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas, excluded_areas, detector_view)
+                             captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas, excluded_areas, detector_view, source_frame)
 
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
         return self._enqueue(camera, frame, timestamp, None, captured_at, 'scene', instant_areas)
 
-    def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas, excluded_areas=(), detector_view=None):
+    def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas, excluded_areas=(), detector_view=None, source_frame=None):
         with self.condition:
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
@@ -137,7 +138,7 @@ class SharedObjectDetector:
             self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
                                     list(motion_boxes or []), captured_at, mode, instant_areas,
-                                    uuid.uuid4().hex, time.monotonic(), tuple(excluded_areas), detector_view)
+                                    uuid.uuid4().hex, time.monotonic(), tuple(excluded_areas), source_frame if self.archive_frames else None, detector_view)
             self.condition.notify()
             return True
 
@@ -232,7 +233,7 @@ class SharedObjectDetector:
                 with self.condition:
                     self.condition.wait_for(lambda: bool(self.pending))
                     camera, sample = self.pending.popitem(last=False)
-                    frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _, excluded_areas, detector_view = sample
+                    frame, timestamp, generation, regions, captured_at, mode, instant_areas, frame_id, _, excluded_areas, source_frame, detector_view = sample
                     self.processing_camera = camera
                     self.processing_started = time.monotonic()
                     self.processing_sample = (frame_id, frame)
@@ -247,7 +248,7 @@ class SharedObjectDetector:
                     detections, crop_result = [], {'motion_regions': regions,
                                                   'error': 'motion-gated inference failed'}
                 if archive is not None:
-                    archive.submit(camera, frame_id, frame, {
+                    record = {
                         'captured_at': captured_at,
                         'source_id': camera,
                         'motion_regions': regions,
@@ -256,7 +257,9 @@ class SharedObjectDetector:
                         'detector_view': predictor.metadata if isinstance(predictor, MotionView) else {'mode': 'native'},
                         'failed': bool(crop_result.get('error')),
                         'detections': crop_result.get('full_frame_detections', []),
-                    })
+                    }
+                    archive.submit(camera, frame_id, source_frame if source_frame is not None else frame,
+                                   archive_record(record, frame, source_frame))
                 with self.condition:
                     self.processing_camera = None
                     self.processing_started = None
@@ -459,12 +462,14 @@ class ObjectClipRecorder:
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None):
+    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None, source_frame=None):
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter
         areas = instant_areas or []
         exclusion_options = {'excluded_areas': excluded_areas} if excluded_areas else {}
+        if source_frame is not None:
+            exclusion_options['source_frame'] = source_frame
         if detector_view:
             exclusion_options['detector_view'] = detector_view
         if motion_boxes and instant_areas and submit_instant:

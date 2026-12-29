@@ -1,4 +1,5 @@
 """Keep a fresh main-stream sample for substream-triggered inference."""
+from detector_geometry import capture_sar
 from datetime import datetime, timezone
 import logging
 import re
@@ -35,7 +36,7 @@ class MainStreamFrames:
                     ok, frame = capture.read()
                     if not ok or frame is None:
                         break
-                    self.latest = (time.monotonic(), datetime.now(timezone.utc).isoformat(), frame)
+                    self.latest = (time.monotonic(), datetime.now(timezone.utc).isoformat(), frame, capture_sar(capture))
                     if first_frame:
                         logging.info('Main-stream sampler ready camera=%s resolution=%sx%s',
                                      self.label, frame.shape[1], frame.shape[0])

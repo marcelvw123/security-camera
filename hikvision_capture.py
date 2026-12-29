@@ -9,7 +9,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+def bridge_sar(image):
+    """FFmpeg's MJPEG encoder writes the SAR numerator and denominator into APP0."""
+    if (len(image) >= 20 and image[:11] == bytes.fromhex('ffd8ffe000104a46494600')
+            and image[13] == 0):
+        return int.from_bytes(image[14:16], 'big'), int.from_bytes(image[16:18], 'big')
+    return 0, 0
+
+
 class HikvisionCapture:
+    sar = (0, 0)
+
     def __init__(self, url, verification_code, timeout=10, sample_fps=None):
         node = os.environ.get('HIKVISION_NODE_BINARY') or shutil.which('node') or shutil.which('nodejs') or str(Path.home() / '.local/share/securitycamera/node/bin/node')
         if not node:
@@ -25,6 +35,10 @@ class HikvisionCapture:
             raise
 
     def get(self, prop):
+        if prop == cv2.CAP_PROP_SAR_NUM:
+            return self.sar[0]
+        if prop == cv2.CAP_PROP_SAR_DEN:
+            return self.sar[1]
         return 0.0  # the existing recording path uses its normal fallback FPS
 
     def read(self):
