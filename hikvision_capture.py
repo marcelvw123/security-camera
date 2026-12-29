@@ -50,7 +50,10 @@ class HikvisionCapture:
                 if end >= 0:
                     image = bytes(self.buffer[start:end+2]); del self.buffer[:end+2]
                     frame = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if frame is not None: return True, frame
+                    if frame is not None:
+                        # Let recorders queue this exact image without re-encoding it.
+                        self.last_jpeg = image
+                        return True, frame
                     continue
                 if start: del self.buffer[:start]
             elif len(self.buffer) > 2:

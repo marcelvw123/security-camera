@@ -463,7 +463,7 @@ class PriorityAreaGate:
 class ObjectClipRecorder:
     """Create one separate short clip for a confirmed event using capture frames."""
     def __init__(self, detector, camera, output_dir, writer_factory, status_callback, preroll,
-                 min_free_bytes, fps=10, seconds=20, alert_camera=None, send_alerts=True):
+                 min_free_bytes, fps=10, seconds=20, alert_camera=None, send_alerts=True, lead_seconds=3):
         self.detector, self.camera = detector, camera
         self.alert_camera = alert_camera or camera
         self.send_alerts = send_alerts
@@ -471,6 +471,7 @@ class ObjectClipRecorder:
         self.status_callback, self.min_free_bytes = status_callback, min_free_bytes
         self.fps, self.seconds = fps, seconds
         self.preroll = preroll
+        self.lead_seconds = lead_seconds
         self.gate = ObjectGate()
         from alert_policy import AlertPolicy
         self.alert_policy = AlertPolicy()
@@ -484,10 +485,10 @@ class ObjectClipRecorder:
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None, source_frame=None):
+    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None, source_frame=None, jpeg=None):
         import shutil
         from datetime import datetime
-        from motion_preroll import AsyncPreRollWriter
+        from motion_preroll import AsyncPreRollWriter, recording_slots
         areas = instant_areas or []
         exclusion_options = {'excluded_areas': excluded_areas} if excluded_areas else {}
         if source_frame is not None:
@@ -553,7 +554,11 @@ class ObjectClipRecorder:
                     path = self.output_dir / f"object_{name}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
                     height, width = frame.shape[:2]
                     raw = self.writer_factory(path, self.fps, (width, height))
-                    self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps, exact_trigger=exact_trigger)
+                    # Keep the lead-in relative to the detection, including time
+                    # spent waiting for inference. Avoid encoding the whole history.
+                    lead = self.lead_seconds + (now - timestamp)
+                    self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps,
+                                                     lead_seconds=lead, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
                     start_metadata(self.writer.path)
                     if exact_trigger is not None:
@@ -578,9 +583,9 @@ class ObjectClipRecorder:
                 if shutil.disk_usage(self.output_dir).free < self.min_free_bytes:
                     logging.warning('Object clip stopped: disk reserve reached')
                     self.end_time = min(now, self.end_time)
-            while self.next_frame <= min(now, self.end_time):
-                self.writer.write(frame)
-                self.next_frame += 1/self.fps
+            count, self.next_frame = recording_slots(self.next_frame, min(now, self.end_time), self.fps)
+            for _ in range(count):
+                self.writer.write(frame, jpeg=jpeg)
             if now >= self.end_time:
                 self.close()
         return checked

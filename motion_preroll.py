@@ -1,9 +1,21 @@
 """Small, compressed per-camera frame buffer for motion-triggered clips."""
 from collections import deque
 import math
+import logging
 
 import cv2
 import numpy as np
+
+
+def recording_slots(next_time, now, fps):
+    """Keep fractional timing across reads, but never backfill a capture outage."""
+    if now + 1e-7 < next_time:
+        return 0, next_time
+    due = 1 + math.floor((now - next_time + 1e-7) * fps)
+    # Allow a short cadence mismatch (e.g. 15 fps source, 20 fps clip).
+    # Skip the missing interval entirely when the feed or encoder stalls.
+    count = due if due <= max(1, int(fps * .2)) else 1
+    return count, next_time + due / fps
 
 
 class MotionPreRoll:
@@ -22,16 +34,18 @@ class MotionPreRoll:
         self.total_bytes = 0
         self.next_sample = None
 
-    def add(self, timestamp, frame):
+    def add(self, timestamp, frame, jpeg=None):
         if not self.seconds or not self.max_bytes:
             return
         if self.next_sample is not None and timestamp < self.next_sample:
             return
         self.next_sample = timestamp + self.interval
-        ok, encoded = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ok:
-            return
-        data = encoded.tobytes()
+        data = jpeg
+        if data is None:
+            ok, encoded = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                return
+            data = encoded.tobytes()
         if len(data) <= self.max_bytes:
             self.frames.append((timestamp, data))
             self.total_bytes += len(data)
@@ -54,13 +68,18 @@ class MotionPreRoll:
         if not frames or fps <= 0:
             return 0.0
         count = 0
+        timeline = 0.0
         for i, (timestamp, data) in enumerate(frames):
             end = frames[i + 1][0] if i + 1 < len(frames) else trigger_time
             exact = isinstance(data, np.ndarray)
             decoded = data if exact else cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
             if decoded is None:
                 continue
-            frame_count = max(0, int(round((end - timestamp) * fps)))
+            # Quantize cumulative time, not each sample independently. A late
+            # trigger or a hole in the buffer must not become a long still.
+            duration = end - timestamp
+            timeline += duration if duration <= self.interval * 1.6 else self.interval
+            frame_count = max(0, round(timeline * fps) - count)
             if exact:
                 if on_trigger:
                     on_trigger(count / fps)
@@ -74,8 +93,8 @@ class MotionPreRoll:
 class AsyncPreRollWriter:
     """Write pre-roll off the capture thread; bound queued live-frame memory.
 
-    When encoding falls behind, the producer blocks rather than dropping frames.
-    The byte limit is per camera; a single oversized frame is allowed when empty.
+    A full encoder queue must never block the shared RTSP and detection loop.
+    The byte limit is per writer; a single oversized frame is allowed when empty.
     """
     def __init__(self, writer, preroll, trigger_time, fps,
                  max_queue_bytes=24 * 1024 * 1024, max_frames=32, *, lead_seconds=None, exact_trigger=None):
@@ -88,6 +107,7 @@ class AsyncPreRollWriter:
         self.max_frames = max_frames
         self.queue = deque()
         self.queued_bytes = 0
+        self.skipped = 0
         self.condition = threading.Condition()
         self.closed = False
         self.error = None
@@ -116,6 +136,10 @@ class AsyncPreRollWriter:
                     frame, size = self.queue.popleft()
                     self.queued_bytes -= size
                     self.condition.notify_all()
+                if isinstance(frame, bytes):
+                    frame = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        raise ValueError('invalid queued camera JPEG')
                 self.writer.write(frame)
         except Exception as exc:
             with self.condition:
@@ -131,16 +155,21 @@ class AsyncPreRollWriter:
                     self.error = self.error or exc
                     self.condition.notify_all()
 
-    def write(self, frame):
-        size = int(frame.nbytes)
+    def write(self, frame, jpeg=None):
         with self.condition:
-            while (not self.error and not self.closed and self.queue and
-                   (len(self.queue) >= self.max_frames or self.queued_bytes + size > self.max_queue_bytes)):
-                self.condition.wait()
             if self.error:
                 raise RuntimeError('motion clip writer failed') from self.error
             if self.closed:
                 raise RuntimeError('motion clip writer is closed')
+            # Keep the fast path decode-free. Under load the bridge's immutable
+            # JPEG buys several seconds of buffering at the same memory limit.
+            if self.queue and jpeg is not None:
+                frame = jpeg
+            size = len(frame) if isinstance(frame, bytes) else int(frame.nbytes)
+            if self.queue and (len(self.queue) >= self.max_frames or
+                               self.queued_bytes + size > self.max_queue_bytes):
+                self.skipped += 1
+                return
             self.queue.append((frame, size))
             self.queued_bytes += size
             self.condition.notify_all()
@@ -150,5 +179,7 @@ class AsyncPreRollWriter:
             self.closed = True
             self.condition.notify_all()
         self.thread.join()
+        if self.skipped:
+            logging.warning('Recording queue full for %s: skipped %d output frames', self.path, self.skipped)
         if self.error:
             raise RuntimeError('motion clip writer failed') from self.error

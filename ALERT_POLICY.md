@@ -22,6 +22,12 @@ Seed SQL from an existing manifest with `python -m scripts.import_replay_scenari
 
 In the Pi app, choose **Saved Media → Analyzed frames → Save to replay manifest**, confirm the recording time, and label objects in the admin Replay suite. Use **Refresh cases** in the dashboard to see new cases added from another device.
 
+## Recording continuity
+
+Object clips use the configured motion lead-in (three seconds by default) before the triggering detection, plus available frames captured during inference and a 20-second live window. A delayed alert keeps its exact trigger image and the offset is calculated from frames actually written. Normal frame-rate conversion can repeat a sample briefly. Missing intervals are skipped instead of filling long gaps with a single image, so playback may be shorter than wall-clock time.
+
+The encrypted camera bridge shares JPEGs with pre-roll and busy writers. Each recording queue is bounded. If an encoder cannot keep up, the app logs skipped output frames when the clip closes. Those skips are separate from the inference queue drop count.
+
 ## Per-camera display geometry
 
 Live capture resolves each camera stream independently. The display ratio is decoded width divided by height times the sample aspect ratio (SAR). OpenCV provides SAR for direct streams. The encrypted FFmpeg bridge can carry it in JPEG headers. Missing, square or implausible metadata leaves unconfigured frames unchanged. A resolution by itself cannot identify the intended proportions.

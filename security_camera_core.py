@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from motion_difference import FrameDifferenceMotion
 from detector_geometry import capture_sar, load_profiles, preview_pixels, project_regions, StreamGeometry
-from motion_preroll import AsyncPreRollWriter, MotionPreRoll
+from motion_preroll import AsyncPreRollWriter, MotionPreRoll, recording_slots
 from motion_shadow import MotionShadowComparison
 from motion_clip_metadata import start_metadata, update_metadata, finish_metadata, load_metadata
 from runtime_warnings import configure_runtime_warnings
@@ -428,15 +428,17 @@ def write_recording_frames_until(
     clip_end_time,
     next_clip_frame_time,
     now=None,
+    jpeg=None,
 ):
-    now = now or time.monotonic()
-    frame_interval = 1 / max(fps, 1)
-    last_frame_time = min(now, clip_end_time)
-    while next_clip_frame_time <= last_frame_time:
-        writer.write(annotated_frame)
+    now = time.monotonic() if now is None else now
+    count, next_clip_frame_time = recording_slots(next_clip_frame_time, min(now, clip_end_time), fps)
+    for _ in range(count):
+        if jpeg is not None:
+            writer.write(annotated_frame, jpeg=jpeg)
+        else:
+            writer.write(annotated_frame)
         if raw_writer is not None:
             raw_writer.write(raw_frame)
-        next_clip_frame_time += frame_interval
     return next_clip_frame_time
 
 
@@ -1175,7 +1177,8 @@ def run_detection(
         from object_detection import ObjectClipRecorder
         object_recorder = ObjectClipRecorder(object_detector, object_source_id or window_title, object_output_dir,
             clip_writer, object_status_callback or (lambda _recording: None), preroll,
-            MOTION_MIN_FREE_MB * 1024 * 1024, alert_camera=window_title, send_alerts=not bool(replay))
+            MOTION_MIN_FREE_MB * 1024 * 1024, alert_camera=window_title, send_alerts=not bool(replay),
+            lead_seconds=MOTION_PREROLL_SECONDS)
     shadow = MotionShadowComparison(window_title) if MOTION_SHADOW_ENABLED else None
     storage_warning_at = 0.0
     next_recording_space_check = 0.0
@@ -1264,16 +1267,8 @@ def run_detection(
                     object_recorder.reset()
                 if writer is not None and last_recording_frame is not None and last_recording_raw_frame is not None:
                     now = time.monotonic()
-                    next_clip_frame_time = write_recording_frames_until(
-                        writer,
-                        None,
-                        last_recording_frame,
-                        last_recording_raw_frame,
-                        fps,
-                        clip_end_time,
-                        next_clip_frame_time,
-                        now=now,
-                    )
+                    # No new image was received. Do not encode the stale frame.
+                    next_clip_frame_time = max(next_clip_frame_time, now)
                     last_recording_progress_second = emit_recording_progress(
                         analysis_callback,
                         active_clip_path,
@@ -1410,7 +1405,10 @@ def run_detection(
                                else motion_record_interval_seconds)
             if heartbeat_callback:
                 heartbeat_callback(loop_now)
-            preroll.add(loop_now, frame)
+            jpeg = getattr(cap, 'last_jpeg', None)
+            if not isinstance(jpeg, bytes):
+                jpeg = None
+            preroll.add(loop_now, frame, jpeg=jpeg)
             # Keep the background model and live motion display current during recording.
             skip_detection_for_recording = False
             detection_due = DETECTION_INTERVAL_SECONDS <= 0 or loop_now >= next_detection_time
@@ -1673,7 +1671,7 @@ def run_detection(
                                 object_recorder.detector.submit(
                                     object_recorder.camera, frame, loop_now, motion_boxes, **instant_options)
                         instant_options["submit_instant"] = False
-                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at, **instant_options)
+                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at, jpeg=jpeg, **instant_options)
                     if replay and checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_result_callback:
@@ -1726,6 +1724,7 @@ def run_detection(
                     clip_end_time,
                     next_clip_frame_time,
                     now=now,
+                    jpeg=jpeg,
                 )
                 last_recording_progress_second = emit_recording_progress(
                     analysis_callback,
