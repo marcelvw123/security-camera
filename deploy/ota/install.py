@@ -15,12 +15,15 @@ from urllib.request import urlopen
 UNIT = "security-camera-web-user.service"
 
 
+UNITS = (UNIT, "security-camera-web.service")
+
+
 def service(action):
     subprocess.run(["systemctl", "--user", action, UNIT], check=True)
 
 
 def health():
-    with urlopen("http://127.0.0.1:8080/api/health", timeout=4) as response:
+    with urlopen("http://127.0.0.1:8080/api/health", timeout=20) as response:
         data = json.load(response)
     if data["selected_not_running"]:
         raise RuntimeError("Selected cameras missing")
@@ -99,29 +102,46 @@ def activate(app, stage, backup):
         raise
 
 
+def install(payload, app):
+    global UNIT
+    active = []
+    for name in UNITS:
+        if subprocess.run(["systemctl", "--user", "is-active", "--quiet", name]).returncode == 0:
+            active.append(name)
+    if len(active) != 1:
+        raise RuntimeError("Expected exactly one active camera service")
+    UNIT = active[0]
+    working = subprocess.check_output(["systemctl", "--user", "show", UNIT,
+                                       "-p", "WorkingDirectory", "--value"], text=True).strip()
+    if not working or Path(working).resolve() != app.resolve():
+        raise RuntimeError("Unexpected camera service directory")
+    os.chdir(app)
+    with tempfile.TemporaryDirectory(dir=app) as tmp:
+        root = Path(tmp)
+        stage = root / "stage"
+        with tarfile.open(fileobj=payload, mode="r:") as archive:
+            stage_files(archive, stage)
+        backup = Path(tempfile.mkdtemp(prefix=".ota-backup-", dir=app))
+        print(f"Previous files saved in {backup}", flush=True)
+        activate(app, stage, backup)
+
+
 def main():
-    users = [u for u in pwd.getpwall() if u.pw_uid >= 1000 and
-             (Path(u.pw_dir) / ".config/systemd/user" / UNIT).is_file()]
-    if len(users) != 1:
-        raise RuntimeError("Expected one user with the installed camera service")
-    user, = users
-    # Open Connect's private payload before permanently dropping root.
     with open("app.tar", "rb") as payload:
-        os.initgroups(user.pw_name, user.pw_gid)
-        os.setgid(user.pw_gid)
-        os.setuid(user.pw_uid)
-        os.environ.update(HOME=user.pw_dir, USER=user.pw_name,
-                          XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}",
-                          DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{user.pw_uid}/bus")
-        app = Path(user.pw_dir) / "securitycamera"
-        os.chdir(app)
-        with tempfile.TemporaryDirectory(dir=app) as tmp:
-            stage = Path(tmp)
-            with tarfile.open(fileobj=payload, mode="r:") as archive:
-                stage_files(archive, stage)
-            backup = Path(tempfile.mkdtemp(prefix=".ota-backup-", dir=app))
-            print(f"Previous files saved in {backup}", flush=True)
-            activate(app, stage, backup)
+        if os.getuid() == 0:
+            users = [u for u in pwd.getpwall() if u.pw_uid >= 1000 and
+                     any((Path(u.pw_dir) / ".config/systemd/user" / unit).is_file()
+                         for unit in UNITS)]
+            if len(users) != 1:
+                raise RuntimeError("Expected one user with the installed camera service")
+            user, = users
+            os.initgroups(user.pw_name, user.pw_gid)
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+            os.environ.update(HOME=user.pw_dir, USER=user.pw_name,
+                              XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}",
+                              DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{user.pw_uid}/bus")
+        install(payload, Path.home() / "securitycamera")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ outfile="$PWD/dist/ota/securitycamera-$version.tar.zst"
 git archive --format=tar HEAD -- ':(top,glob)*.py' assessment-view.js \
   hikvision/LICENSE ':(top,glob)hikvision/*.js' > "$stage/app.tar"
 printf '%s %s\n' "$version" "$(git rev-parse HEAD)" > "$stage/OTA_VERSION"
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  touch -d "@$SOURCE_DATE_EPOCH" "$stage/OTA_VERSION"
+fi
 tar -rf "$stage/app.tar" -C "$stage" OTA_VERSION
 mkdir "$stage/check"
 tar -xf "$stage/app.tar" -C "$stage/check"

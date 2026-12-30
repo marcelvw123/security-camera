@@ -1,4 +1,4 @@
-name: Package Raspberry Pi Connect
+name: Raspberry Pi Connect release
 
 on:
   workflow_dispatch:
@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   package:
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -37,16 +39,54 @@ jobs:
         run: |
           version="build-${GITHUB_SHA:0:12}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           deploy/ota/build.sh "$version"
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "Download the artifact, unzip it and upload only the .tar.zst file to Raspberry Pi Connect." >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified Connect package for $version" >> "$GITHUB_STEP_SUMMARY"
           cat dist/ota/*.sha256 >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: securitycamera-${{ env.VERSION }}
           path: |
             dist/ota/*.tar.zst
             dist/ota/*.sha256
+            dist/ota/*.manifest.sha256sum
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    needs: package
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify transferred archive and manifest
+        run: |
+          sha256sum -c *.sha256
+          hash=$(tar --zstd -xOf *.tar.zst _manifest_.yaml | sha256sum | cut -d' ' -f1)
+          test "$hash" = "$(cat *.manifest.sha256sum)"
+
+      - name: Sign and verify package with GitHub Actions identity
+        run: |
+          curl -fsSL --retry 3 https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o ./cosign
+          echo '51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign' | sha256sum -c -
+          chmod +x cosign
+          ./cosign sign-blob --yes --bundle package.sigstore.json *.tar.zst
+          ./cosign verify-blob --bundle package.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com *.tar.zst
+      - name: Publish stable version for enrolled Pis
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes "Camera application from $GITHUB_SHA" \
+            *.tar.zst *.sha256 package.sigstore.json
