@@ -17,7 +17,10 @@
     entry.className = 'assessment-entry';
     const verdict = item.IsSuspicious ? 'Suspicious' : 'Not suspicious';
     entry.append(element('summary', `${verdict} · ${item.Scenario}`));
-    const date = new Date(item.CreatedAt).toLocaleString();
+    const date = (item.IncidentAt ? 'Incident' : 'Assessed') + ' · ' +
+      new Date(item.IncidentAt || item.CreatedAt).toLocaleString('en-GB', {
+        dateStyle:'medium', timeStyle:'medium', timeZone:'Africa/Johannesburg'
+      }) + ' SAST';
     const source = [item.DeviceName, item.Camera, date].filter(Boolean).join(' · ');
     entry.append(element('p', source), element('p', item.Filename));
     if (item.DeviceId) {

@@ -1,5 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const alerts = new Set(['none', 'one_person_overnight', 'two_or_more_people', 'instant_human']);
@@ -68,42 +67,6 @@ export async function saveTrainingClip(archive, training, clip) {
  const pinned = await pinBlob(training, name);
  if (pinned.sha256!==clip.sha256) throw new Error('Training copy checksum mismatch');
  return {container:training.containerName,...pinned};
-}
-
-export function replayManifestStore(filename) {
- let pendingWrite = Promise.resolve();
-
- async function readManifest() {
-  const manifest=JSON.parse(await readFile(filename,'utf8'));
-  if (manifest.schema_version!==1 || !Array.isArray(manifest.cases)) {
-   throw new Error('Expected a version 1 replay manifest');
-  }
-  return manifest;
- }
-
- return {
-  async read(id) {
-   const {cases}=await readManifest();
-   return cases.find(entry=>entry.id===id) ?? null;
-  },
-  save(entry) {
-   const write=pendingWrite.then(async()=>{
-    const manifest=await readManifest();
-    const index=manifest.cases.findIndex(item=>item.id===entry.id);
-    if (index===-1) manifest.cases.push(entry);
-    else manifest.cases[index]=entry;
-
-    const temporary=path.join(path.dirname(filename),'.replay-'+randomUUID()+'.tmp');
-    const {mode}=await stat(filename);
-    try {
-     await writeFile(temporary,JSON.stringify(manifest,null,2)+'\n',{flag:'wx',mode:mode & 0o777});
-     await rename(temporary,filename);
-    } finally { await rm(temporary,{force:true}); }
-   });
-   pendingWrite=write.catch(()=>{});
-   return write;
-  }
- };
 }
 
 export function replayScenarioApi(base, token) {

@@ -8,6 +8,7 @@ import { DefaultAzureCredential } from '@azure/identity';
 import { pipeline } from 'node:stream/promises';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { incidentPage } from './incident-time.js';
 import { parseRange } from './range.js';
 import { deviceManagementRouter, deviceStore } from './device-management.js';
 import { recipientManagementRouter, recipientStore } from './recipient-management.js';
@@ -204,12 +205,27 @@ app.use('/replay', replayRunner({
  root: process.env.ADMIN_REPLAY_ROOT || fileURLToPath(new URL('../', import.meta.url)),
  python: process.env.ADMIN_REPLAY_PYTHON || fileURLToPath(new URL('../.venv/bin/python', import.meta.url)),
 }));
+// Keep the admin console usable while the two SQL columns are being added.
+let captureSchema;
+async function captureFields(db) {
+ if (!captureSchema || captureSchema.until < Date.now()) {
+  const {recordset:[row]} = await db.request().query(`
+   SELECT COL_LENGTH('dbo.VideoClips','CapturedAt') AS clips,
+          COL_LENGTH('dbo.MediaArchive','CapturedAt') AS archive`);
+  captureSchema = {until:Date.now()+30000,
+   clip:row.clips ? 'COALESCE(v.CapturedAt,v.SourceCreatedAt)' : 'v.SourceCreatedAt',
+   archive:row.archive ? 'm.CapturedAt' : 'CAST(NULL AS datetime2)'};
+ }
+ return captureSchema;
+}
 app.get('/api/clip-assessments', async (req, res, next) => {
  try {
   const offset = req.query.offset ?? '0';
   if (typeof offset !== 'string' || !/^\d{1,9}$/.test(offset)) return res.sendStatus(400);
-  const result = await (await pool()).request().input('offset', sql.Int, Number(offset)).query(`
-    SELECT a.ClipId,a.Model,a.Prompt,a.Scenario,a.IsSuspicious,a.Reasoning,a.CreatedAt,
+  const db=await pool();
+  const {clip}=await captureFields(db);
+  const result = await db.request().input('offset', sql.Int, Number(offset)).query(`
+    SELECT a.ClipId,a.Model,a.Prompt,a.Scenario,a.IsSuspicious,a.Reasoning,a.CreatedAt,${clip} AS IncidentAt,
            v.DeviceId,v.Camera,v.Filename,d.Name AS DeviceName,
            (SELECT count(*) FROM dbo.ClipAssessmentFrames f WHERE f.ClipId=a.ClipId) AS FrameCount,
            (SELECT min(f.FrameOrder) FROM dbo.ClipAssessmentFrames f
@@ -217,7 +233,7 @@ app.get('/api/clip-assessments', async (req, res, next) => {
     FROM dbo.ClipAssessments a
     JOIN dbo.VideoClips v ON v.ClipId=a.ClipId
     JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
-    ORDER BY a.CreatedAt DESC,a.ClipId DESC OFFSET @offset ROWS FETCH NEXT 21 ROWS ONLY`);
+    ORDER BY COALESCE(${clip},v.CreatedAt) DESC,a.ClipId DESC OFFSET @offset ROWS FETCH NEXT 21 ROWS ONLY`);
   const rows = result.recordset;
   res.json({items:rows.slice(0,20),has_more:rows.length>20});
  } catch (error) { next(error); }
@@ -325,14 +341,15 @@ app.get('/api/media',async(req,res,next)=>{try {
  const filename=String(req.query.filename || '').trim();
  if(!kinds.has(kind)||device.length>100||filename.length>255||!Number.isInteger(page)||page<1||page>10000) return res.status(400).json({error:'Invalid filter'});
  const db=await pool(), request=db.request().input('device',sql.NVarChar(100),device).input('offset',sql.Int,(page-1)*30).input('take',sql.Int,31).input('filename',sql.NVarChar(255),filename);
+ const {clip,archive}=await captureFields(db);
  let query;
  if(kind==='alerts') query=`
   WITH alert_page AS (
-   SELECT v.ClipId,v.DeviceId,v.Filename,v.Camera,v.ContentType,v.CreatedAt,v.Detected,v.Scenario
+   SELECT v.ClipId,v.DeviceId,v.Filename,v.Camera,v.ContentType,v.CreatedAt,${clip} AS IncidentAt,v.Detected,v.Scenario
    FROM dbo.VideoClips v JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
    WHERE v.Status=N'uploaded' AND (@device=N'' OR v.DeviceId=@device)
     AND (@filename=N'' OR CHARINDEX(@filename,v.Filename)>0)
-   ORDER BY v.CreatedAt DESC,v.ClipId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+   ORDER BY COALESCE(${clip},v.CreatedAt) DESC,v.ClipId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
   ), ranked_matches AS (
    SELECT v.ClipId,m.DeviceId,m.MediaId,
     ROW_NUMBER() OVER (PARTITION BY v.ClipId ORDER BY ABS(DATEDIFF_BIG(second,v.CreatedAt,m.CreatedAt)),m.MediaId) AS rn
@@ -341,14 +358,14 @@ app.get('/api/media',async(req,res,next)=>{try {
    WHERE m.Kind=N'object' AND m.Status=N'verified'
   )
   SELECT v.ClipId AS Id,v.DeviceId,d.Name AS DeviceName,v.Filename,v.Camera,v.ContentType,v.CreatedAt,
-   v.Detected AS Summary,v.Scenario AS Scenario,
+   v.IncidentAt,v.Detected AS Summary,v.Scenario AS Scenario,
    JSON_QUERY(CASE WHEN ISJSON(a.MetadataJson)=1 THEN a.MetadataJson END,'$.detections.alert_events') AS AlertEvents,
    CAST(NULL AS nvarchar(20)) AS Review,N'alert' AS Kind
   FROM alert_page v
   JOIN dbo.Devices d ON d.DeviceId=v.DeviceId
   LEFT JOIN ranked_matches matched ON matched.ClipId=v.ClipId AND matched.rn=1
   LEFT JOIN dbo.MediaArchive a ON a.DeviceId=matched.DeviceId AND a.MediaId=matched.MediaId
-  ORDER BY v.CreatedAt DESC,v.ClipId DESC OPTION (RECOMPILE)`;
+  ORDER BY COALESCE(v.IncidentAt,v.CreatedAt) DESC,v.ClipId DESC OPTION (RECOMPILE)`;
  else {
   request.input('kind',sql.NVarChar(20),kind);
   query=`
@@ -365,9 +382,15 @@ app.get('/api/media',async(req,res,next)=>{try {
      ORDER BY a.CreatedAt DESC,a.MediaId DESC
     ) recent
     WHERE @device=N'' OR d.DeviceId=@device
-    ORDER BY recent.CreatedAt DESC,recent.MediaId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+    ORDER BY recent.CreatedAt DESC,recent.MediaId DESC,d.DeviceId DESC OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
    )
    SELECT CONVERT(nvarchar(36),m.MediaId) AS Id,m.DeviceId,p.DeviceName,m.Filename,m.ContentType,
+    ${archive} AS CapturedAt,
+    CASE WHEN ${archive} IS NULL AND ISJSON(m.MetadataJson)=1 THEN COALESCE(
+      JSON_VALUE(m.MetadataJson,'$.captured_at'),
+      JSON_VALUE(m.MetadataJson,'$.detections.alert_events[0].captured_at'),
+      JSON_VALUE(m.MetadataJson,'$.detections.captured_at'))
+    END AS LegacyCapture,
     m.CreatedAt,m.Review,m.Kind,CAST(NULL AS nvarchar(255)) AS Camera,
     CAST(NULL AS nvarchar(1000)) AS Summary,CASE WHEN m.Kind=N'object' THEN
      JSON_QUERY(CASE WHEN ISJSON(m.MetadataJson)=1 THEN m.MetadataJson END,'$.detections.objects')
@@ -379,9 +402,13 @@ app.get('/api/media',async(req,res,next)=>{try {
     ) THEN 1 ELSE 0 END AS bit) AS HasAlert
    FROM archive_page p
    JOIN dbo.MediaArchive m ON m.DeviceId=p.DeviceId AND m.MediaId=p.MediaId
-   ORDER BY m.CreatedAt DESC,m.MediaId DESC OPTION (RECOMPILE)`;
+   ORDER BY m.CreatedAt DESC,m.MediaId DESC,m.DeviceId DESC OPTION (RECOMPILE)`;
  }
- const rows=(await request.query(query)).recordset;
+ const rows=kind==='alerts' ? (await request.query(query)).recordset :
+  await incidentPage(async (skip,size)=>{
+   request.replaceInput('offset',sql.Int,skip).replaceInput('take',sql.Int,size);
+   return (await request.query(query)).recordset;
+  },(page-1)*30,31);
  const items=rows.slice(0,30).map(({AlertEvents,...row})=>{
   if (row.Kind==='object') {
    const objects=JSON.parse(row.DetectedObjects || 'null');
@@ -390,7 +417,7 @@ app.get('/api/media',async(req,res,next)=>{try {
   if (row.Kind!=='alert') return row;
   const events=JSON.parse(AlertEvents || 'null');
   const scenarios=Array.isArray(events) ? events.map(event=>event?.scenario).filter(s=>typeof s==='string' && s) : [];
-  return {...row,Scenarios:[...new Set(scenarios.length ? scenarios : [row.Scenario].filter(s=>s && s!=='no_scenario_detected'))]};
+  return {...row,TimeSource:row.IncidentAt?'Incident':'Archived',Scenarios:[...new Set(scenarios.length ? scenarios : [row.Scenario].filter(s=>s && s!=='no_scenario_detected'))]};
  });
  res.json({items,hasMore:rows.length>30,page});
 } catch(e){next(e);} });

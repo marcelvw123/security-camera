@@ -3,7 +3,8 @@ const $=id=>document.getElementById(id);
 const state={page:1,items:[],selected:null,hasMore:false,request:0};
 const text=(tag,value,cls)=>{const node=document.createElement(tag);node.textContent=value;if(cls)node.className=cls;return node;};
 async function api(url){const res=await fetch(url,{headers:{Accept:'application/json'}});if(!res.ok)throw new Error('Unable to load data');return res.json();}
-function date(value){if(!value)return 'Unknown';const v=String(value);return new Date(/[zZ]|[+-]\d\d:\d\d$/.test(v)?v:v+'Z').toLocaleString();}
+const timestamp = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'medium',timeZone:'Africa/Johannesburg'});
+function date(value){return timestamp.format(new Date(value))+' SAST';}
 const scenarioNames = {
  one_person_overnight:'One person overnight',
  instant_human:'Instant human',
@@ -16,7 +17,7 @@ function show(item, row){
  const previous=$('items').querySelector('.selected');
  if(previous) previous.classList.remove('selected');
  row.classList.add('selected');
- const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected objects',Array.isArray(item.DetectedObjects) ? JSON.stringify(item.DetectedObjects) : null],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);panel.append(replayReview(item));}
+ const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],[item.TimeSource+' time',item.IncidentAt && date(item.IncidentAt)],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected objects',Array.isArray(item.DetectedObjects) ? JSON.stringify(item.DetectedObjects) : null],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);panel.append(replayReview(item));}
 function replayReview(item) {
  const still = item.Kind === 'image';
  const source = item.Kind === 'alert' ? 'alert' : 'archive';
@@ -117,7 +118,7 @@ function renderItems(){
   badges.append(text('span',item.Kind,'badge'));
   if(item.HasAlert) badges.append(text('span','Alert','badge badge-alert'));
   top.append(text('strong',item.DeviceName||item.DeviceId),badges);
-  row.append(top,text('p',date(item.CreatedAt)),text('p',item.Camera?`${item.Camera} · ${item.Filename}`:item.Filename));
+  row.append(top,text('p',item.TimeSource+' · '+date(item.IncidentAt || item.CreatedAt),'incident-time'),text('p',item.Camera?`${item.Camera} · ${item.Filename}`:item.Filename));
   row.addEventListener('click',()=>{
    const selection=window.getSelection();
    if(selection && !selection.isCollapsed && selection.containsNode(row,true)) return;

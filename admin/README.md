@@ -1,15 +1,15 @@
 # Camera Archive admin application
 
-This application browses registered homes and their Azure-hosted media from your Mac. Archive access is read-only. The admin app can add cases to the local replay manifest. By default, it listens on `127.0.0.1` and localhost access requires no login.
+This application browses registered homes and their Azure-hosted media from your Mac. Archive access is read-only. The admin app can add cases to the shared replay suite. By default, it listens on `127.0.0.1` and localhost access requires no login.
 
 ## Start
 
 1. Install FFmpeg (with the `libx264` encoder) and make sure `ffmpeg` is on your PATH. The admin service also checks the standard Homebrew locations. Set `ADMIN_FFMPEG_PATH` if FFmpeg is installed elsewhere. From this directory, run `npm ci` the first time.
 2. Run `npm start` and open http://127.0.0.1:3001 on your Mac. Press Ctrl+C in the terminal to stop it.
 
-By default the app reads the Azure SQL and storage settings from the adjacent `securitycamera.api/.env`. To use separate credentials, copy `.env.example` to `.env` in this directory and provide the overrides. A dedicated SQL principal with `SELECT` on `dbo.Devices`, `dbo.MediaArchive`, and `dbo.VideoClips` and a read-only blob credential are preferable. The app does not query device token hashes or modify media. Keep credentials private.
+By default the app reads the Azure SQL and storage settings from the sibling API checkout at `../../securitycamera.api/.env`. To use separate credentials, copy `.env.example` to `.env` in this directory and provide the overrides. A dedicated SQL principal with `SELECT` on `dbo.Devices`, `dbo.MediaArchive`, and `dbo.VideoClips` and a read-only blob credential are preferable. The app does not query device token hashes or modify media. Keep credentials private.
 
-Only verified archived media and uploaded legacy alert clips are shown. Alert clips are in their own filter, because some are copies of archive recordings. Archive timestamps indicate upload time rather than necessarily the time recorded. Camera names are shown when available; older archives only contain the name in the filename. Videos are converted to temporary browser-compatible MP4 files for playback and seeking. The app removes each temporary file when its playback response ends. The app logs device ID and source during playback.
+Only verified archived media and uploaded legacy alert clips are shown. Alert clips are in their own filter, because some are copies of archive recordings. Media is ordered newest incident first in SAST. The UTC CapturedAt column holds the Pi capture time. Older alerts fall back to SourceCreatedAt. Older archives fall back to stored timestamp metadata, then the SAST recording filename, then archive time. Archive timestamps more than one minute ahead of upload are treated as unreliable. The detail view also shows the archive time. Camera names are shown when available; older archives only contain the name in the filename. Videos are converted to temporary browser-compatible MP4 files for playback and seeking. The app removes each temporary file when its playback response ends. The app logs device ID and source during playback.
 
 ## Registered devices
 
@@ -50,13 +50,11 @@ LAN access uses HTTP. Use it on trusted Wi-Fi and avoid forwarding the port on y
 
 ## Review clips for replay
 
-Open a recording and expand **Add to replay suite**. Pick the date and time shown at the start of the footage and choose the expected alert. The recording timezone defaults to South Africa. Optionally add notes or record a visibility window in seconds. Every saved replay case is automatically marked as a training candidate. The runner compares alert counts and types. The window is saved as a review annotation.
+Open a recording and expand **Add to replay suite**. Pick the date and time shown at the start of the footage and choose the expected alert. The recording timezone defaults to South Africa. Optionally add notes or record a visibility window in seconds. Every saved replay case is automatically marked as a training candidate. The runner compares model predictions against reviewed object labels. The window is saved as a review annotation.
 
 **Save to replay manifest** pins the original Blob by ETag and SHA-256, copies the clip into the private `camera-replay-fixtures/training-clips/` folder, and links the first recorded archive evidence image when available. The app checks the training copy's SHA-256 before saving the case and reuses matching training copies on repeat saves. The Azure credential needs read access to the archive and read/write access to the private replay container.
 
-The button adds or updates the case in
-`../securitycamerapython/tests/fixtures/replay_manifest.json`. The default
-runner uses the pinned training copy directly.
+The app writes cases through the shared replay API. Set `REPLAY_SCENARIOS_API_URL` and `REPLAY_SCENARIOS_TOKEN` in the admin environment. The runner uses the pinned training copy directly.
 
 When the archive records the live trigger position, the case includes the
 capture time and the offset within the original video. Training still requires
