@@ -4,10 +4,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloud_upload import CloudUploadConfig, build_upload_url_request, complete_clip_upload
+from cloud_upload import upload_file, CloudUploadConfig, build_upload_url_request, complete_clip_upload
 
 
 class CloudUploadConfigTests(unittest.TestCase):
+    def test_muted_alert_does_not_retry_uploaded_clip(self):
+        config = CloudUploadConfig(api_base_url='https://example.test', device_id='example', device_token='secret')
+        with tempfile.TemporaryDirectory() as directory:
+            clip = Path(directory) / 'clip.mp4'
+            clip.write_bytes(b'clip')
+            with patch('cloud_upload.post_json', return_value={'upload_url': 'https://example.test', 'clip_id': 'clip'}), patch(
+                'cloud_upload.upload_to_blob', return_value=True
+            ), patch('cloud_upload.complete_clip_upload', return_value={'whatsapp_alert': 'skipped_muted'}):
+                self.assertTrue(upload_file(str(clip), {'scenario': 'object_detected'}, config=config))
+
     def test_empty_inherited_values_do_not_mask_dotenv_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             env = Path(directory) / '.env'
