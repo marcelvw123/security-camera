@@ -7,8 +7,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 from cloud_upload import alert_frame_path
-from moving_object_gate import MovingObjectGate
-from notification_scenarios import count_people, crop_person_supported, evaluate_person_scenario, motion_scenario_people
+from notification_scenarios import count_people, local_capture_time, is_overnight
 from object_detection import ObjectClipRecorder
 
 
@@ -22,49 +21,9 @@ class NotificationScenarioTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_one_person_at_overnight_boundaries(self):
-        detections=[person([0,0,10,20])]
-        for time,expected in [('2026-11-20T22:59:59+02:00',False),('2026-11-20T23:00:00+02:00',True),
-                              ('2026-11-21T04:59:59+02:00',True),('2026-11-21T05:00:00+02:00',False)]:
-            self.assertEqual(bool(evaluate_person_scenario(detections,time)),expected,time)
-        self.assertTrue(evaluate_person_scenario(detections,'2026-11-20T21:00:00+00:00'))
-
-    def test_two_people_any_time_and_no_vehicle_only_alert(self):
-        two=[person([0,0,10,20]),person([20,0,30,20])]
-        for time in ('2026-11-20T12:00:00+02:00','2026-11-20T22:00:00+02:00'):
-            self.assertEqual(evaluate_person_scenario(two,time)['scenario'],'two_or_more_people')
-            self.assertIsNone(evaluate_person_scenario([{'label':'car','box':[0,0,5,5]}],time))
-
-    def test_overnight_single_requires_displacement_on_the_person_track(self):
-        gate = MovingObjectGate()
-        stationary = person([50, 40, 70, 80])
-        regions = [(30, 20, 90, 80)]
-        overnight = '2026-11-24T02:52:00+02:00'
-        for timestamp in (1, 2):
-            qualified = [item for item in gate.observe([stationary], regions, timestamp, 200, 150, [2.0])
-                         if item['qualified']]
-            self.assertTrue(qualified)
-            self.assertIsNone(evaluate_person_scenario(motion_scenario_people(qualified, []), overnight))
-        moving = person([60, 40, 80, 80])
-        qualified = [item for item in gate.observe([moving], regions, 3, 200, 150) if item['qualified']]
-        self.assertEqual(evaluate_person_scenario(motion_scenario_people(qualified, []), overnight)['scenario'],
-                         'one_person_overnight')
-
-    def test_moving_vehicle_does_not_trigger_an_overnight_single_person_alert(self):
-        vehicle = {'label': 'car', 'box': [5, 5, 30, 30], 'qualified': True}
-        stationary_person = person([50, 40, 70, 80])
-        self.assertEqual(motion_scenario_people([vehicle], [stationary_person]), [])
-
     def test_duplicate_crop_does_not_count_as_second_person(self):
         detections=[person([0,0,20,40]),person([1,2,18,38])]
         self.assertEqual(count_people(detections),1)
-        self.assertIsNone(evaluate_person_scenario(detections,'2026-11-20T12:00:00+02:00'))
-
-    def test_small_crop_needs_full_frame_corroboration(self):
-        bird=person([540,440,548,458]);full=person([539,438,550,460])
-        self.assertFalse(crop_person_supported(bird,[],720))
-        self.assertTrue(crop_person_supported(bird,[full],720))
-        self.assertTrue(crop_person_supported(person([100,100,125,150]),[],720))
 
     def test_partial_scene_records_without_restricted_area_alert(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()
@@ -91,9 +50,9 @@ class NotificationScenarioTests(unittest.TestCase):
             self.assertEqual(checks[0][3], [])
             recorder.stop()
 
-    def test_missing_or_naive_time_does_not_trigger(self):
-        self.assertIsNone(evaluate_person_scenario([person([0,0,10,20])],None))
-        self.assertIsNone(evaluate_person_scenario([person([0,0,10,20])],datetime(2026,11,20,23)))
+    def test_missing_or_naive_time_is_not_overnight(self):
+        for captured in (None, datetime(2026, 11, 20, 23)):
+            self.assertFalse(is_overnight(local_capture_time(captured)))
 
     def test_vehicle_motion_and_people_outside_restricted_area_do_not_alert(self):
         frame=np.zeros((100,100,3),np.uint8);detector=MagicMock()

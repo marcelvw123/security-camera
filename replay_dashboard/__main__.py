@@ -21,10 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 STATUSES = {'PASS', 'FAIL', 'INCONCLUSIVE', 'SKIPPED', 'ERROR'}
 
 
-class DuplicateCase(ValueError):
-    pass
-
-
 class Replay:
     def __init__(self, manifest):
         self.manifest = manifest

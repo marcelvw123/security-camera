@@ -92,7 +92,7 @@ class CameraAspectTests(unittest.TestCase):
              patch.object(core, 'detect_motion', return_value=[]), \
              patch.object(core, 'MotionPreRoll') as buffer, \
              patch('object_detection.ObjectClipRecorder', return_value=recorder):
-            core.run_detection(self.url, 'camera', set(), lambda: len(reads) >= 3,
+            core.run_detection(self.url, 'camera', lambda: len(reads) >= 3,
                 object_detector=MagicMock(), aspect_ratio_provider=lambda: '4:3' if reads else '16:9',
                 geometry_callback=lambda ratio, view, raw, display: changes.append((ratio, display[1])))
         self.assertEqual(changes, [('16:9', 192), ('4:3', 144)])

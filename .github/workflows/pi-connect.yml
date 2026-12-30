@@ -23,10 +23,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test installer and alert policy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test installer and live camera paths
         run: |
           python3 -m unittest discover -s deploy/ota
-          python3 -m unittest discover -s tests -p test_alert_policy.py
+          python3 -m pip install -r requirements-headless.txt
+          python3 -m unittest discover -s tests
 
       - name: Install verified Raspberry Pi otamaker
         run: |

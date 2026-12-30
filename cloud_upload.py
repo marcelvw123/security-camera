@@ -4,7 +4,6 @@ import http.client
 import logging
 import mimetypes
 import os
-import threading
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
@@ -45,20 +44,6 @@ class CloudUploadConfig:
             device_id=device_id,
             device_token=device_token,
         )
-
-
-def upload_file_async(file_path: str, metadata: Dict[str, Any], container: Optional[str] = None) -> None:
-    logging.info("Cloud upload queued for file: %s", file_path)
-    thread = threading.Thread(
-        target=upload_file,
-        args=(file_path, metadata, container),
-        daemon=True,
-    )
-    thread.start()
-
-
-def upload_clip_async(clip_path: str, metadata: Dict[str, Any]) -> None:
-    upload_file_async(clip_path, metadata)
 
 
 def upload_file(

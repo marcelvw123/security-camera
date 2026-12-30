@@ -12,8 +12,8 @@ mkdir -p dist/ota
 outfile="$PWD/dist/ota/securitycamera-$version.tar.zst"
 
 # Only committed runtime files, even if the checkout contains private device data.
-git archive --format=tar HEAD -- ':(top,glob)*.py' assessment-view.js \
-  hikvision/LICENSE ':(top,glob)hikvision/*.js' > "$stage/app.tar"
+source deploy/ota/runtime_files.sh
+git archive --format=tar HEAD -- "${runtime_files[@]}" > "$stage/app.tar"
 printf '%s %s\n' "$version" "$(git rev-parse HEAD)" > "$stage/OTA_VERSION"
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   touch -d "@$SOURCE_DATE_EPOCH" "$stage/OTA_VERSION"

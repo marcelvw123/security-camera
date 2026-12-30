@@ -25,9 +25,24 @@ Select up to four cameras in the console and set sensitivity and exclusion areas
 
 For remote support, enable Raspberry Pi Connect and link it to the owner's Raspberry Pi account with `rpi-connect signin`. Keep lingering enabled so remote shell works after reboot. Follow the official Raspberry Pi Connect documentation for account linking and troubleshooting.
 
+## HDMI TV mode
+
+Open **TV mode** in the console or visit `http://127.0.0.1:8080/tv` on the Pi. The grid uses enabled previews at up to about three updates per second. It shows recent detector boxes, which can lag moving subjects. A single person detection anywhere in the eligible image enlarges that camera for eight seconds after the last sighting. Other cameras stay visible. This display rule does not send alerts or change priority areas. When several cameras see people, the first stays enlarged until its focus expires. Red dots indicate recording. The page has no configuration controls, but kiosk mode is not access control.
+
+For automatic HDMI display, use Raspberry Pi OS Desktop with labwc and Chromium. Lite alone cannot run this graphical session. After deploying the updated app and starting the web service, run as the desktop user without sudo.
+
+```sh
+cd ~/securitycamera
+python3 tv_kiosk.py --install
+```
+
+The installer adds one line to the user's labwc autostart. Log out and back in once. For unattended boot, configure desktop auto-login only on a physically secured Pi. Disable desktop screen blanking if the display goes dark. To test immediately from a terminal on the Pi desktop, run `python3 tv_kiosk.py`. Use Ctrl+C in that terminal to stop the test.
+
+With one TV attached, verify Chromium opens full-screen, unplug the cable and check camera health from another device, then reconnect. Either HDMI port works. The watcher checks connector status every two seconds and closes only its dedicated browser when both disconnect. Some TVs keep the HDMI signal connected in standby. The watcher does not switch TV inputs or power on a TV. Check detector queue and memory under normal load before leaving it running. To disable automatic display, run `python3 tv_kiosk.py --remove` and log out and back in.
+
 ## Motion recording interval
 
-Each running camera has a **Motion clips** setting. The default is 120 seconds between motion-only clip starts. In limited mode each clip records 20 seconds plus up to three seconds of pre-trigger frames, even if motion continues; another motion clip can start when the interval has passed. Set a whole number from 20 to 3600 seconds, or set 0 to restore continuous recording until motion has been quiet for the configured quiet period. Preferences remain saved if a camera is stopped and started again.
+Each running camera has a **Motion clips** setting. Select **Turn off motion-only clips** to finalize the current motion recording and prevent new ones. Object clips, alerts, detection and pre-roll remain independent. If object detection is disabled, turning off motion clips leaves this Pi without new recordings for that camera. The default remains 120 seconds between motion-only clip starts. In limited mode each clip records 20 seconds plus up to three seconds of pre-trigger frames, even if motion continues; another motion clip can start when the interval has passed. Set a whole number from 20 to 3600 seconds, or set 0 to restore continuous recording until motion has been quiet for the configured quiet period. Preferences remain saved if a camera is stopped and started again.
 
 This setting changes motion recordings only. Motion checks and object/scenario detection continue during the interval, and an independently triggered object clip can overlap with or start between motion clips. The shared pre-trigger buffer remains available for object clips. A missed object may not have a motion clip during the interval.
 

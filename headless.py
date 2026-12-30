@@ -64,7 +64,6 @@ def run_stream(stream, settings, stop_event, motion_sensitivity):
         run_detection(
             rtsp_url,
             stream.label,
-            set(),
             stop_event.is_set,
             None,
             motion_sensitivity,

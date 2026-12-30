@@ -2,22 +2,16 @@
 
 import argparse
 from collections import Counter
-from datetime import datetime, timedelta
 import hashlib
 import json
-import logging
 import subprocess
 import sys
 import os
 from pathlib import Path
 import tempfile
-import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
-
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def download_fixture(container_url, sas, fixture, destination):
@@ -30,109 +24,6 @@ def download_fixture(container_url, sas, fixture, destination):
             output.write(chunk)
     if digest.hexdigest() != fixture['sha256']:
         raise ValueError('Fixture checksum did not match the manifest')
-
-
-def replay_image(path, recorded_at, detector, source_id):
-    import cv2
-
-    frame = cv2.imread(str(path))
-    if frame is None or frame.shape[0] * frame.shape[1] > 24000000:
-        raise ValueError('Could not decode a supported replay image')
-    try:
-        if not detector.submit_scene(source_id, frame, time.monotonic(), recorded_at.isoformat()):
-            raise RuntimeError('Object detector is unavailable')
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            result = detector.take(source_id)
-            if result is not None:
-                details = result[4]
-                if details.get('error') or details.get('person_verification_error') or detector.health() != 'ready':
-                    raise RuntimeError('Detector or person verifier failed during image replay')
-                return details['scenarios']
-            time.sleep(.05)
-        raise RuntimeError('Image replay timed out')
-    finally:
-        detector.remove(source_id)
-
-
-def live_trigger_coverage(case, duration, warmup):
-    """Bound what a saved video can establish about a recorded live alert."""
-    if 'image' in case:
-        return 'Image replay does not exercise the live motion pipeline.'
-    trigger = case.get('alert_capture_time')
-    uploaded_alert = (case.get('archive_source') or {}).get('source') == 'alert'
-    if not (trigger or case.get('observed_alert') or uploaded_alert):
-        return None
-    offset = case.get('live_trigger_offset_seconds')
-    estimated = offset is None
-    if offset is None:
-        if not trigger:
-            return 'The original trigger position is unavailable for this alert video.'
-        offset = (datetime.fromisoformat(trigger) - datetime.fromisoformat(case['recorded_at'])).total_seconds()
-    if offset < warmup:
-        qualifier = 'estimated at' if estimated else 'at'
-        return f'The original trigger is {qualifier} {offset:.1f}s relative to clip start. Motion replay begins after {warmup:g}s.'
-    if estimated or duration is None or offset >= duration:
-        return 'The saved clip does not establish coverage of the original trigger.'
-    return None
-
-
-def replay_case(case, path, detector, work_dir=None):
-    recorded_at = datetime.fromisoformat(case['recorded_at'])
-    if recorded_at.utcoffset() is None:
-        raise ValueError('Recording time needs a timezone offset')
-    offset = case.get('live_trigger_offset_seconds')
-    if offset is not None and case.get('alert_capture_time'):
-        captured_at = datetime.fromisoformat(case['alert_capture_time'])
-        if captured_at.utcoffset() is None:
-            raise ValueError('Trigger time needs a timezone offset')
-        recorded_at = captured_at - timedelta(seconds=offset)
-    source_id = 'alert-regression:' + case['id']
-    if 'image' in case:
-        return replay_image(path, recorded_at, detector, source_id), None, None
-
-    from security_camera_core import MOTION_WARMUP_SECONDS, run_detection
-    settings = case['replay_settings']
-    instant_areas = settings.get('instant_human_areas')
-    if instant_areas is None:
-        legacy = settings.get('instant_human_area')
-        instant_areas = [legacy] if legacy else []
-    if instant_areas:
-        from motion_difference import FrameDifferenceMotion
-        FrameDifferenceMotion.validate_exclusions(instant_areas)
-    alerts = []
-    inference_failed = False
-    frames_read = False
-    duration = None
-
-    def checks(entries):
-        nonlocal inference_failed
-        for entry in entries:
-            if isinstance(entry, dict):
-                continue
-            _, _, evidence, events, _, _, _, details = entry
-            inference_failed |= bool(details and (details.get('error') or details.get('person_verification_error')))
-            alerts.extend({**event, 'evidence_saved': bool(evidence)} for event in events)
-
-    def progress(_position, video_duration):
-        nonlocal frames_read, duration
-        frames_read = True
-        duration = video_duration
-
-    work_dir = path.parent if work_dir is None else work_dir
-    run_detection(str(path), case['id'], set(), lambda: False,
-                  motion_sensitivity=settings['sensitivity'], excluded_areas=settings['exclusions'],
-                  motion_algorithm=settings['motion_algorithm'], object_detector=detector,
-                  instant_human_areas_provider=(lambda: instant_areas) if instant_areas else None,
-                  object_source_id=source_id,
-                  replay={'path': path, 'recorded_at': recorded_at,
-                          'motion_dir': work_dir / 'motion', 'object_dir': work_dir / 'object'},
-                  replay_check_callback=checks, replay_progress_callback=progress)
-    if not frames_read:
-        raise RuntimeError('Replay decoded no frames')
-    if inference_failed or detector.health() != 'ready':
-        raise RuntimeError('Detector or person verifier failed during replay')
-    return alerts, duration, MOTION_WARMUP_SECONDS
 
 
 def replay_storage(cases):

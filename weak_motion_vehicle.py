@@ -1,6 +1,6 @@
 """Experimental confirmation of weak vehicle detections using motion tracks."""
 import math
-from alert_policy import VEHICLES
+from arm_detector import VEHICLES
 
 
 def _intersection(a, b):

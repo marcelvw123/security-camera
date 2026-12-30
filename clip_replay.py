@@ -136,7 +136,7 @@ class ClipReplay:
         def execute():
             try:
                 if self.job.get('stage', 'motion') == 'motion':
-                    run_detection(str(path), 'Clip test - ' + worker.label, set(), self.stop_event.is_set,
+                    run_detection(str(path), 'Clip test - ' + worker.label, self.stop_event.is_set,
                         motion_sensitivity=worker.sensitivity, excluded_areas=exclusions,
                         motion_algorithm=algorithm, object_detector=detector, object_source_id=source_id,
                         motion_record_interval_seconds=worker.motion_record_interval_seconds,

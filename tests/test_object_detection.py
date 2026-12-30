@@ -5,36 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from object_detection import ObjectGate, ObjectClipRecorder, VehicleDetectionGate
+from object_detection import ObjectClipRecorder
 
 
 def detection(label, x, y=10, w=80, h=80):
     return (label, [x, y, x+w, y+h], .9)
 
-
-class ObjectGateTests(unittest.TestCase):
-    def test_vehicle_detection_starts_immediately_and_rearms_after_quiet(self):
-        gate = VehicleDetectionGate()
-        self.assertTrue(gate.update(1, ['car']))
-        self.assertFalse(gate.update(2, ['car']))
-        self.assertFalse(gate.update(3, []))
-        self.assertFalse(gate.update(10, []))
-        self.assertTrue(gate.update(11, ['car']))
-        self.assertFalse(gate.update(9, []))
-
-    def test_late_positive_still_triggers_after_newer_empty_sample(self):
-        gate = VehicleDetectionGate()
-        self.assertFalse(gate.update(5, []))
-        self.assertTrue(gate.update(4, ['car']))
-
-    def test_person_needs_two_observations_and_does_not_retrigger_until_quiet(self):
-        gate = ObjectGate(quiet_seconds=8)
-        self.assertEqual(gate.update([detection('person', 100)], 1, 1000), [])
-        self.assertEqual(gate.update([detection('person', 105)], 2, 1000), ['person'])
-        self.assertEqual(gate.update([detection('person', 110)], 3, 1000), [])
-        gate.update([], 12, 1000)
-        gate.update([detection('person', 100)], 13, 1000)
-        self.assertEqual(gate.update([detection('person', 102)], 14, 1000), ['person'])
 
 class ObjectClipTests(unittest.TestCase):
     def setUp(self):

@@ -37,6 +37,3 @@ class NanoTests(unittest.TestCase):
 
     def test_small_profile_remains_available(self):
         self.assertEqual(replay.default_replay_model(['yolo11n', 'yolo26s-ncnn']), 'yolo26s-ncnn')
-        with patch.object(replay, 'predict_replay') as predict:
-            replay.predict_yolo26s_replay('model', 'frame')
-            predict.assert_called_once_with('model', 'frame', 'yolo26s-ncnn')

@@ -31,6 +31,7 @@ from app_config import load_dotenv
 from camera_discovery import DiscoveredStream
 import web_discovery
 from camera_registry import CameraRegistry
+from tv_view import TV_HTML, TVOverlay
 from detector_geometry import ASPECT_RATIOS, camera_key
 from main_stream_frames import MainStreamFrames, paired_main_stream
 from archive_client import archive_request, list_archive
@@ -173,7 +174,7 @@ class WorkerState:
     kind: str
     sensitivity: int = 5
     motion_algorithm: str = "difference"
-    motion_record_interval_seconds: int = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
+    motion_record_interval_seconds: int | str = DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
     aspect_key: str | None = None
     aspect_ratio: str | None = None
     geometry: dict = field(default_factory=dict)
@@ -186,6 +187,7 @@ class WorkerState:
     object_error: bool = False
     detected_objects: tuple = ()
     detected_at: float = 0.0
+    tv: TVOverlay = field(default_factory=TVOverlay)
     preview_enabled: bool = True
     frame: bytes | None = None
     frame_version: int = 0
@@ -202,9 +204,10 @@ class WorkerState:
 
     def motion_cooldown_remaining(self):
         with self.condition:
-            if self.last_motion_record_start is None:
+            interval = self.motion_record_interval_seconds
+            if self.last_motion_record_start is None or interval == "off":
                 return 0
-            return max(0, self.last_motion_record_start + self.motion_record_interval_seconds - time.monotonic())
+            return max(0, self.last_motion_record_start + interval - time.monotonic())
 
     def current_exclusions(self):
         with self.exclusions_lock:
@@ -371,16 +374,19 @@ def parse_sensitivity(value):
 
 
 def parse_motion_record_interval(value):
+    if value == "off":
+        return value
     if value is None:
         return DEFAULT_MOTION_RECORD_INTERVAL_SECONDS
     if isinstance(value, bool) or not isinstance(value, int) or (value != 0 and not 20 <= value <= 3600):
-        raise ValueError('Motion clip interval must be 0 (unlimited) or 20–3600 seconds.')
+        raise ValueError('Motion clip interval must be off, 0 (unlimited) or 20–3600 seconds.')
     return value
 
 
 def update_frame(worker, frame_bytes):
     with worker.condition:
         worker.frame = frame_bytes
+        worker.tv.preview_at = time.monotonic()
         worker.frame_version += 1
         worker.condition.notify_all()
 
@@ -449,12 +455,10 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
         run_detection(
             stream_url,
             worker.label,
-            set(),
             worker.stop_event.is_set,
             preview_frame_callback(worker),
             sensitivity,
             lambda message: update_status(worker, message),
-            upload_on_motion=True,
             excluded_areas=excluded_areas,
             motion_algorithm=motion_algorithm,
             exclusions_provider=worker.current_exclusions,
@@ -463,6 +467,7 @@ def run_camera_worker(worker, stream, settings, sensitivity, excluded_areas=None
             object_status_callback=lambda value: update_object_status(worker, value),
             object_source_id=worker.source_id,
             object_result_callback=worker.record_objects,
+            overlay_callback=worker.tv.update,
             heartbeat_callback=lambda now: setattr(worker, 'last_frame_at', now),
             motion_sensitivity_provider=lambda: worker.sensitivity,
             aspect_ratio_provider=lambda: worker.aspect_ratio,
@@ -747,6 +752,20 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             return self.send_html(INDEX_HTML)
+        if parsed.path == "/tv":
+            return self.send_html(TV_HTML)
+        if parsed.path == "/api/tv":
+            with APP_STATE.lock:
+                workers = list(APP_STATE.workers.values())
+            return self.send_json([worker.tv.summary(worker) for worker in workers])
+        if parsed.path.startswith("/tv/frame/"):
+            worker = APP_STATE.get_worker(unquote(parsed.path[len("/tv/frame/"):]))
+            if worker is not None:
+                with worker.condition:
+                    frame = worker.frame if worker.preview_enabled else None
+                if frame:
+                    return self.send_assessment_content(frame, "image/jpeg")
+            return self.send_error(HTTPStatus.NOT_FOUND)
         if parsed.path == "/assessment-view.js":
             script = Path(__file__).with_name("assessment-view.js").read_bytes()
             return self.send_assessment_content(script, "application/javascript; charset=utf-8")
@@ -1883,6 +1902,7 @@ INDEX_HTML = r"""<!doctype html>
     <h1>Motion Detection Console</h1>
     <div id="connectionStatus">Idle</div>
     <div id="healthStatus" role="status"></div>
+    <a href="/tv" target="_blank" rel="noopener">TV mode</a>
     <a href="/api/diagnostics/export">Download diagnostics</a>
     <button id="connectionOpen" class="secondary" type="button">Connection settings</button>
   </header>
@@ -2007,6 +2027,7 @@ INDEX_HTML = r"""<!doctype html>
   <dialog id="motionIntervalDialog" class="interval-dialog" aria-labelledby="motionIntervalTitle">
     <h2 id="motionIntervalTitle">Motion clip interval</h2>
     <p class="status">Time between motion clip starts. Motion and object detection continue throughout. Enter 0 to record continuously while motion persists.</p>
+    <label><input id="motionOff" type="checkbox"> Turn off motion-only clips</label>
     <label for="motionIntervalInput">Seconds (0, or 20–3600)</label>
     <input id="motionIntervalInput" type="number" min="0" max="3600" step="1">
     <div id="motionIntervalStatus" class="status" role="status"></div>
@@ -2238,7 +2259,7 @@ INDEX_HTML = r"""<!doctype html>
               ${preview.previewEnabled ? `<button class="secondary" data-zone-id="${encodeURIComponent(preview.sourceId)}">Excluded areas</button>` : ""}
               ${preview.previewEnabled ? `<button class="secondary" data-instant-zone-id="${encodeURIComponent(preview.sourceId)}">Person priority areas (${preview.instantHumanAreas.length})</button>` : ""}
               <button class="secondary" data-motion-level="${encodeURIComponent(preview.sourceId)}">Motion sensitivity: ${preview.sensitivity ?? 5}/10</button>
-              <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
+              <button class="secondary" data-motion-interval-id="${encodeURIComponent(preview.sourceId)}">Motion clips: ${preview.motionRecordInterval === "off" ? "off" : preview.motionRecordInterval ? `${escapeHtml(String(preview.motionRecordInterval))}s` : 'unlimited'}</button>
               ${preview.useMainStream == null ? "" : `<button class="secondary" data-main-toggle="${encodeURIComponent(preview.sourceId)}" aria-pressed="${preview.useMainStream}" title="Prefer the main stream for object detection and saved images. Motion stays on the substream.">Main stream for detection: ${preview.useMainStream ? 'On' : 'Off'}</button>`}
               <button class="danger" data-stop-id="${encodeURIComponent(preview.sourceId)}">Stop</button>
             </div>
@@ -2768,15 +2789,20 @@ INDEX_HTML = r"""<!doctype html>
       if (!preview) return;
       intervalCamera = sourceId;
       $('motionIntervalTitle').textContent = `Motion clip interval — ${preview.label}`;
-      $('motionIntervalInput').value = preview.motionRecordInterval ?? 120;
+      $('motionOff').checked = preview.motionRecordInterval === 'off';
+      $('motionIntervalInput').disabled = $('motionOff').checked;
+      $('motionIntervalInput').value = $('motionOff').checked ? 120 : preview.motionRecordInterval ?? 120;
       $('motionIntervalStatus').textContent = '';
       $('motionIntervalDialog').showModal();
     }
+    $('motionOff').addEventListener('change', () => {
+      $('motionIntervalInput').disabled = $('motionOff').checked;
+    });
     $('motionIntervalCancel').addEventListener('click', () => $('motionIntervalDialog').close());
     $('motionIntervalSave').addEventListener('click', async () => {
       const rawValue = $('motionIntervalInput').value.trim();
-      const value = Number(rawValue);
-      if (!rawValue || !Number.isInteger(value) || (value !== 0 && (value < 20 || value > 3600))) {
+      const value = $('motionOff').checked ? 'off' : Number(rawValue);
+      if (value !== 'off' && (!rawValue || !Number.isInteger(value) || (value !== 0 && (value < 20 || value > 3600)))) {
         $('motionIntervalStatus').textContent = 'Enter 0, or a whole number from 20 to 3600.';
         return;
       }

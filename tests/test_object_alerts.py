@@ -16,11 +16,11 @@ class ObjectAlertTests(unittest.TestCase):
              patch('object_alerts.queue_object_alert') as queue_alert:
             empty = Path(directory) / 'empty.mp4'
             start_metadata(empty); update_metadata(empty, [])
-            core.finalize_recorded_clip(empty, 'Camera 801', None, upload_on_motion=True)
+            core.finalize_recorded_clip(empty)
             queue_alert.assert_not_called()
             detected = Path(directory) / 'detected.mp4'
             start_metadata(detected); update_metadata(detected, ['car'], 'car.jpg', alerts=[{'label':'car','reason':'vehicle moved'}])
-            core.finalize_recorded_clip(detected, 'Camera 801', None, upload_on_motion=True)
+            core.finalize_recorded_clip(detected)
             queue_alert.assert_not_called()
 
     def test_raw_detection_alone_does_not_send_an_alert(self):
@@ -29,7 +29,7 @@ class ObjectAlertTests(unittest.TestCase):
              patch('object_alerts.queue_object_alert') as queue_alert:
             clip = Path(directory) / 'stationary.mp4'
             start_metadata(clip); update_metadata(clip, ['bus'], 'bus.jpg', decisions=['stationary vehicle present during baseline'])
-            core.finalize_recorded_clip(clip, 'Camera 701', None, upload_on_motion=True)
+            core.finalize_recorded_clip(clip)
             queue_alert.assert_not_called()
 
     def test_disabled_alerts_never_queue(self):
@@ -38,7 +38,7 @@ class ObjectAlertTests(unittest.TestCase):
              patch('object_alerts.queue_object_alert') as queue_alert:
             clip = Path(directory) / 'detected.mp4'
             start_metadata(clip); update_metadata(clip, ['person'])
-            core.finalize_recorded_clip(clip, 'Camera 701', None, upload_on_motion=True)
+            core.finalize_recorded_clip(clip)
             queue_alert.assert_not_called()
 
     def test_video_alert_uses_object_scenario(self):

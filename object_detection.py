@@ -29,72 +29,6 @@ def live_model_path(root):
     return root / 'models' / 'yolo11n.pt'
 
 
-class ObjectGate:
-    """Confirm people across samples."""
-    def __init__(self, quiet_seconds=8):
-        self.previous = []
-        self.previous_time = None
-        self.active = False
-        self.last_seen = None
-        self.quiet_seconds = quiet_seconds
-
-    def update(self, detections, timestamp, width):
-        matches = []
-        if self.previous_time is not None and 0 < timestamp - self.previous_time <= 8:
-            used = set()
-            for label, box, confidence in detections:
-                category = label
-                if category != 'person':
-                    continue
-                x1, y1, x2, y2 = box
-                cx, cy = (x1+x2)/2, (y1+y2)/2
-                choices = []
-                for i, (old_label, old_box, _) in enumerate(self.previous):
-                    old_category = old_label
-                    if i in used or old_category != category:
-                        continue
-                    ox1, oy1, ox2, oy2 = old_box
-                    distance = math.hypot(cx-(ox1+ox2)/2, cy-(oy1+oy2)/2)
-                    if distance <= max(width*.10, x2-x1, ox2-ox1):
-                        choices.append((distance, i))
-                if choices:
-                    distance, i = min(choices)
-                    used.add(i)
-                    matches.append(category)
-        self.previous, self.previous_time = detections, timestamp
-        if matches:
-            self.last_seen = timestamp
-            if not self.active:
-                self.active = True
-                return sorted(set(matches))
-        elif self.active and self.last_seen is not None and timestamp - self.last_seen >= self.quiet_seconds:
-            self.active = False
-        return []
-
-
-class VehicleDetectionGate:
-    """Start immediately on a detection, and rearm after a quiet sampled period."""
-    def __init__(self, quiet_seconds=8):
-        self.active = False
-        self.last_seen = None
-        self.last_sample = None
-        self.quiet_seconds = quiet_seconds
-
-    def update(self, timestamp, labels):
-        detected = any(label in VEHICLES for label in labels)
-        if self.last_sample is not None and timestamp < self.last_sample and not detected:
-            return False
-        self.last_sample = max(timestamp, self.last_sample or timestamp)
-        if detected:
-            self.last_seen = max(timestamp, self.last_seen or timestamp)
-            if not self.active:
-                self.active = True
-                return True
-        elif self.active and self.last_seen is not None and timestamp - self.last_seen >= self.quiet_seconds:
-            self.active = False
-        return False
-
-
 class SharedObjectDetector:
     """Keep the first waiting frame per camera until analysis starts."""
     QUEUE_CAPACITY = 8
@@ -102,7 +36,6 @@ class SharedObjectDetector:
     def __init__(self, model_path, interval=1.0, *, archive_frames=True):
         self.model_path = Path(model_path)
         self.archive_frames = archive_frames
-        self.weak_model_path = os.getenv('WEAK_MOTION_MODEL', '').strip()
         self.interval = interval
         self.condition = threading.Condition()
         self.pending = OrderedDict()
@@ -119,7 +52,7 @@ class SharedObjectDetector:
         self.thread = threading.Thread(target=self._run, daemon=True, name='object-inference')
         self.thread.start()
 
-    def submit(self, camera, frame, timestamp, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, *, excluded_areas=(), detector_view=None, source_frame=None):
+    def submit(self, camera, frame, timestamp, motion_boxes=None, captured_at=None, instant_areas=None, *, excluded_areas=(), detector_view=None, source_frame=None):
         if not motion_boxes:
             return
         return self._enqueue(camera, frame, timestamp, motion_boxes,
@@ -474,20 +407,13 @@ class ObjectClipRecorder:
         self.preroll = preroll
         self.lead_seconds = lead_seconds
         self.finalizer = ClipFinalizer()
-        self.gate = ObjectGate()
-        from alert_policy import AlertPolicy
-        self.alert_policy = AlertPolicy()
-        from weak_motion_vehicle import WeakMotionVehicle
-        self.weak_motion_vehicle = WeakMotionVehicle()
-        self.last_idle_submit = None
         self.last_motion_event = {}
         self.priority_area_gate = PriorityAreaGate()
-        self.vehicle_gate = VehicleDetectionGate()
         self.writer = None
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
 
-    def observe(self, frame, now, motion_active, motion_boxes=None, motion_pair=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None, source_frame=None, jpeg=None):
+    def observe(self, frame, now, motion_active, motion_boxes=None, captured_at=None, instant_areas=None, submit_instant=True, *, excluded_areas=(), detector_view=None, source_frame=None, jpeg=None, overlay_callback=None):
         import shutil
         from datetime import datetime
         from motion_preroll import AsyncPreRollWriter, recording_slots
@@ -497,15 +423,9 @@ class ObjectClipRecorder:
             exclusion_options['source_frame'] = source_frame
         if detector_view:
             exclusion_options['detector_view'] = detector_view
-        if motion_boxes and instant_areas and submit_instant:
-            self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
-                                 captured_at=captured_at, instant_areas=instant_areas, **exclusion_options)
-        elif motion_boxes:
-            if captured_at is None:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair, **exclusion_options)
-            else:
-                self.detector.submit(self.camera, frame, now, motion_boxes, motion_pair,
-                                     captured_at=captured_at, **exclusion_options)
+        if motion_boxes:
+            self.detector.submit(self.camera, frame, now, motion_boxes, captured_at=captured_at,
+                                 instant_areas=instant_areas if submit_instant else None, **exclusion_options)
         result = self.detector.take(self.camera)
         found = []
         checked = []
@@ -592,6 +512,11 @@ class ObjectClipRecorder:
                 self.writer.write(frame, jpeg=jpeg)
             if now >= self.end_time:
                 self.close(background=jpeg is not None)
+        if checked and overlay_callback is not None:
+            try:
+                overlay_callback(timestamp, detections, captured.shape if captured is not None else None)
+            except Exception:
+                logging.exception("Preview overlay failed for %s", self.camera)
         return checked
 
     def save_evidence(self, frame, detections, captured_at=None):
@@ -676,8 +601,3 @@ class ObjectClipRecorder:
             self.close()
         finally:
             self.detector.remove(self.camera)
-
-    def reset(self):
-        self.stop()
-        self.gate = ObjectGate()
-        self.vehicle_gate = VehicleDetectionGate()

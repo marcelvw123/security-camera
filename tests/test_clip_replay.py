@@ -102,7 +102,7 @@ class ClipReplayTests(unittest.TestCase):
                  patch.object(core, 'detect_motion', return_value=[(2,2,20,20)]), \
                  patch.object(core, 'create_video_writer') as video_writer:
                 video_writer.return_value.path = root/'motion'/'result.mp4'
-                core.run_detection(str(video), 'test', set(), lambda:False, motion_algorithm='background',
+                core.run_detection(str(video), 'test', lambda:False, motion_algorithm='background',
                     object_detector=detector, object_source_id='replay:test',
                     replay={'path':video, 'recorded_at':datetime.fromisoformat('2026-11-20T22:15:00+02:00'),
                             'motion_dir':root/'motion', 'object_dir':root/'object'},

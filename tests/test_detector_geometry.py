@@ -67,13 +67,6 @@ class DetectorGeometryTests(unittest.TestCase):
         native = StreamGeometry({self.key: {'display': 'native'}}, self.url, 'manual:301', 'direct')
         self.assertIs(native.normalize(frame, Fraction(2)), frame)
 
-    def test_encrypted_bridge_sar_is_per_image(self):
-        from hikvision_capture import bridge_sar
-        jpeg = bytes.fromhex('ffd8ffe000104a46494600010200000200010000')
-        self.assertEqual(bridge_sar(jpeg), (2, 1))
-        self.assertEqual(bridge_sar(jpeg[:13] + bytes([1]) + jpeg[14:]), (0, 0))
-        self.assertEqual(bridge_sar(jpeg[:14]), (0, 0))
-
     def test_original_coordinates_and_normalized_zoom_reconstruction(self):
         import cv2
         import json
@@ -189,7 +182,7 @@ class DetectorGeometryTests(unittest.TestCase):
              patch.object(core, 'MotionPreRoll') as buffer, \
              patch.object(core, 'detect_motion', return_value=[(250, 234, 76, 20)]) as detect, \
              patch('object_detection.ObjectClipRecorder', return_value=recorder):
-            core.run_detection(self.url, 'cam', set(), lambda: bool(output), output.append,
+            core.run_detection(self.url, 'cam', lambda: bool(output), output.append,
                                object_detector=MagicMock(), object_source_id='manual:301',
                                motion_algorithm='background')
         frame = recorder.observe.call_args.args[0]

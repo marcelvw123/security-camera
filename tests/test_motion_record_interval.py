@@ -37,6 +37,16 @@ class MotionRecordIntervalTests(unittest.TestCase):
                 restarted = webapp.start_camera(stream)
                 self.assertEqual(restarted.motion_record_interval_seconds,180)
 
+    def test_off_survives_restart_and_clears_cooldown(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                webapp, 'MOTION_INTERVALS_FILE', Path(directory) / 'intervals.json'):
+            webapp.save_motion_record_interval('701', 'off')
+            worker = webapp.WorkerState('701', 'Front', MagicMock(), MagicMock(), 'camera')
+            worker.note_motion_recording(webapp.time.monotonic())
+            worker.motion_record_interval_seconds = webapp.load_motion_record_intervals()['701']
+            self.assertEqual(worker.motion_record_interval_seconds, 'off')
+            self.assertEqual(worker.motion_cooldown_remaining(), 0)
+
     def test_other_camera_interval_is_independent(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(webapp, 'MOTION_INTERVALS_FILE', Path(directory)/'intervals.json'):

@@ -130,10 +130,6 @@ def predict_replay(model, frame, key=DEFAULT_MODEL):
     ])
 
 
-def predict_yolo26s_replay(model, frame):
-    return predict_replay(model, frame, 'yolo26s-ncnn')
-
-
 def compare_objects(labels, predictions):
     """Match boxes one to one at 0.30 IoU."""
     candidates = [

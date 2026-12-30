@@ -9,13 +9,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-def bridge_sar(image):
-    """FFmpeg's MJPEG encoder writes the SAR numerator and denominator into APP0."""
-    if (len(image) >= 20 and image[:11] == bytes.fromhex('ffd8ffe000104a46494600')
-            and image[13] == 0):
-        return int.from_bytes(image[14:16], 'big'), int.from_bytes(image[16:18], 'big')
-    return 0, 0
-
 
 class HikvisionCapture:
     sar = (0, 0)
