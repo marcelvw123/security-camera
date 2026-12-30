@@ -42,7 +42,7 @@ class ArchiveManager:
                 if not path.is_file() or path.suffix.lower() not in ({'.jpg', '.jpeg', '.png'} if kind == 'image' else {'.mp4', '.mov', '.avi', '.mkv', '.m4v'}):
                     continue
                 try:
-                    data = load_metadata(path) if kind != 'image' else None
+                    data = load_metadata(path)
                     if data and data.get('recording'):
                         continue
                     # A newly created writer may not yet have written its sidecar.

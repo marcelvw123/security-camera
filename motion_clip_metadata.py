@@ -1,4 +1,5 @@
 """Per-clip summary of completed sampled object checks, stored beside recordings."""
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -36,8 +37,25 @@ def write_metadata(clip_path, data):
             os.unlink(temporary)
 
 
-def start_metadata(clip_path):
-    write_metadata(clip_path, {'version': 1, 'recording': True, 'samples': 0, 'objects': []})
+def capture_utc(data):
+    # Prefer the first alert frame to the start of its containing recording.
+    events = data.get('alert_events') or []
+    for value in ((events[0].get('captured_at') if events else None), data.get('captured_at')):
+        try:
+            stamp = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(timezone.utc).isoformat()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
+def start_metadata(clip_path, captured_at=None, *, recording=True):
+    data = {'version': 1, 'recording': recording, 'samples': 0, 'objects': []}
+    stamp = capture_utc({'captured_at': captured_at})
+    if stamp:
+        data['captured_at'] = stamp
+    write_metadata(clip_path, data)
 
 
 def update_metadata(clip_path, labels, evidence=None, alerts=None, decisions=None, associations=None, crop_comparison=None):

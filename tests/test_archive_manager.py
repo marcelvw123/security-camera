@@ -6,6 +6,20 @@ from archive_manager import ArchiveManager
 from motion_clip_metadata import start_metadata, finish_metadata, update_metadata
 
 class ArchiveManagerTests(unittest.TestCase):
+    def test_detection_image_keeps_original_time_until_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'frame.jpg'
+            path.write_bytes(b'jpeg')
+            start_metadata(path, '2026-12-29T01:46:07+02:00', recording=False)
+            manager = ArchiveManager(root/'queue.db', {'image':root})
+            manager.scan()
+            def verify(_id, _path, _kind, metadata, *_args):
+                self.assertEqual(metadata['detections']['captured_at'], '2026-12-28T23:46:07+00:00')
+                return True
+            self.assertEqual(manager.outbox.process_one(verify), 'verified')
+            self.assertFalse(list(root.glob('*.detections.json')))
+
     def test_active_clips_are_not_archived_and_interrupted_are_recovered(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

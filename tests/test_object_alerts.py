@@ -59,5 +59,6 @@ class ObjectAlertTests(unittest.TestCase):
             self.assertEqual(metadata['detection_frame_index'], 37)
             self.assertEqual(metadata['detection_frame_jpeg_path'], snapshot)
             self.assertFalse(snapshot.exists())
+            self.assertEqual(metadata['captured_at'], '2026-12-08T20:15:00+00:00')
             self.assertEqual(metadata['created_at'], '2026-12-08T22:15:00+02:00')
             self.assertFalse(metadata['upload_on_motion'])

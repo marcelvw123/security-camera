@@ -683,7 +683,7 @@ def list_archived_media(folder_key, offset=0):
                 "motion_associations": metadata.get("motion_associations", []),
                 "crop_comparisons": metadata.get("crop_comparisons", []),
                 "evidence": [{"name": name, "url": "/archive-image/" + quote(name, safe="")} for name in metadata.get("evidence", []) if isinstance(name, str) and Path(name).name == name],
-                "size": row.get("SizeBytes", 0), "modified": row.get("CreatedAt", ""),
+                "size": row.get("SizeBytes", 0), "modified": row.get("CapturedAt") or wrapper.get("captured_at") or row.get("CreatedAt", ""),
                 "url": "/archive-media/" + media_id, "type": MEDIA_FOLDERS[folder_key]["type"]})
         except (KeyError, TypeError, ValueError):
             logging.warning("Invalid archive record was skipped")

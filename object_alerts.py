@@ -8,7 +8,7 @@ from pathlib import Path
 
 from alert_outbox import AlertOutbox
 from cloud_upload import alert_frame_path, upload_clip
-from motion_clip_metadata import load_metadata
+from motion_clip_metadata import capture_utc, load_metadata
 from video_compat import ffmpeg_executable
 
 _lock = threading.Lock()
@@ -88,7 +88,12 @@ def _send(clip_path, camera, labels):
     metadata = {'camera': camera, 'source_name': camera, 'detected': labels,
                 'detected_objects': labels, 'clip_type': 'object_detection',
                 'scenario': 'object_detected', 'upload_on_motion': False}
-    events = (load_metadata(clip_path) or {}).get('alert_events', [])
+    data = load_metadata(clip_path) or {}
+    stamp = capture_utc(data)
+    if stamp:
+        metadata['captured_at'] = stamp
+        metadata['created_at'] = stamp
+    events = data.get('alert_events', [])
     if events:
         event = events[0]
         if event.get('scenario') == 'instant_human':

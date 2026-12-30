@@ -535,7 +535,8 @@ class ObjectClipRecorder:
                 decisions.append('no objects detected')
             # A delayed result can start a clip below after motion has already ended.
             save_frame = events or (labels and (motion_active or self.writer or found))
-            evidence = self.save_evidence(captured, boxes) if save_frame else None
+            sample_time = (crop_result or {}).get('captured_at')
+            evidence = self.save_evidence(captured, boxes, sample_time) if save_frame else None
             for event in events:
                 logging.info('Alert event camera=%s source=full_frame object=%s reason=%s',
                              self.camera, event['label'], event['reason'])
@@ -563,7 +564,7 @@ class ObjectClipRecorder:
                     self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps,
                                                      lead_seconds=lead, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
-                    start_metadata(self.writer.path)
+                    start_metadata(self.writer.path, sample_time)
                     if exact_trigger is not None:
                         from object_alerts import alerts_enabled
                         if alerts_enabled():
@@ -593,7 +594,7 @@ class ObjectClipRecorder:
                 self.close(background=jpeg is not None)
         return checked
 
-    def save_evidence(self, frame, detections):
+    def save_evidence(self, frame, detections, captured_at=None):
         """Store the actual full frame used by inference, annotated in source pixels."""
         import cv2
         import shutil
@@ -632,6 +633,10 @@ class ObjectClipRecorder:
                     temporary = out.name
                     out.write(encoded.tobytes())
                     out.flush()
+                if captured_at:
+                    # Publish the JPEG only after its capture time is available to the scanner.
+                    from motion_clip_metadata import start_metadata
+                    start_metadata(path, captured_at, recording=False)
                 os.replace(temporary, path)
             finally:
                 if temporary and os.path.exists(temporary):

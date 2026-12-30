@@ -23,6 +23,18 @@ class Connection:
 
 
 class ArchiveTransportTests(unittest.TestCase):
+    def test_utc_capture_survives_delay_and_prefers_first_alert(self):
+        config = CloudUploadConfig('https://api.test', 'device', 'token')
+        for kind in ('motion','object','image'):
+            data = {'captured_at': '2026-12-29T01:46:09+02:00'}
+            if kind == 'object':
+                data['alert_events'] = [{'captured_at':'2026-12-29T01:46:07+02:00'}]
+            with patch('archive_transport.post_json', return_value={'status':'verified'}) as post:
+                upload_archive('id', Path('test.jpg' if kind == 'image' else 'test.mp4'), kind,
+                               {'detections':data}, bytes(16), 1, config)
+                self.assertEqual(post.call_args_list[0].args[2]['captured_at'],
+                                 '2026-12-28T23:46:07+00:00' if kind == 'object' else '2026-12-28T23:46:09+00:00')
+
     def test_streams_bytes_and_requires_server_verification(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'clip.mp4'

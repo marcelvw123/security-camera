@@ -7,7 +7,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from itertools import count
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Set
 from urllib.parse import quote
@@ -470,6 +470,7 @@ def upload_saved_clip(
     analysis_callback=noop_analysis_callback,
     upload_on_motion=False,
     detection_frame_path=None,
+    captured_at=None,
 ):
     clip_path = Path(clip_path)
     log_trigger_step(trigger_id, "STEP_7_GEMMA_ANALYSIS_STARTED", "clip=%s", clip_path)
@@ -501,6 +502,8 @@ def upload_saved_clip(
         "scenario": scenario_name,
         "trigger_id": trigger_id,
     }
+    if captured_at:
+        metadata.update(captured_at=captured_at, created_at=captured_at)
     if detection_frame_path is not None:
         metadata["detection_frame_path"] = detection_frame_path
     if gemma_analysis:
@@ -529,6 +532,7 @@ def upload_non_scenario_clip(
     trigger_id=None,
     analysis_callback=noop_analysis_callback,
     upload_on_motion=False,
+    captured_at=None,
 ):
     if clip_path is None:
         return
@@ -542,6 +546,7 @@ def upload_non_scenario_clip(
         "no_scenario_detected",
         trigger_id=trigger_id,
         analysis_callback=analysis_callback,
+        captured_at=captured_at,
         upload_on_motion=upload_on_motion,
     )
 
@@ -716,6 +721,7 @@ def finalize_recorded_clip(
     status_callback=noop_status_callback,
     analysis_callback=noop_analysis_callback,
     upload_on_motion=False,
+    captured_at=None,
 ):
     if clip_path is None:
         return
@@ -755,6 +761,7 @@ def finalize_recorded_clip(
                 detection_frame_path=live_detection_frame_path,
                 trigger_id=trigger_id,
                 analysis_callback=analysis_callback,
+                captured_at=captured_at,
                 upload_on_motion=upload_on_motion,
             )
         else:
@@ -767,6 +774,7 @@ def finalize_recorded_clip(
                 "live recording YOLO found no scenario",
                 trigger_id=trigger_id,
                 analysis_callback=analysis_callback,
+                captured_at=captured_at,
                 upload_on_motion=upload_on_motion,
             )
         return
@@ -829,6 +837,7 @@ def finalize_recorded_clip(
             detection_frame_path=yolo_analysis.detection_frame_path,
             trigger_id=trigger_id,
             analysis_callback=analysis_callback,
+            captured_at=captured_at,
             upload_on_motion=upload_on_motion,
         )
     else:
@@ -840,6 +849,7 @@ def finalize_recorded_clip(
             "post-recording YOLO found no scenario",
             trigger_id=trigger_id,
             analysis_callback=analysis_callback,
+            captured_at=captured_at,
             upload_on_motion=upload_on_motion,
         )
 
@@ -1146,6 +1156,7 @@ def run_detection(
     writer = None
     motion_finalizer = ClipFinalizer()
     active_clip_path = None
+    active_captured_at = None
     active_clip_objects = set()
     active_clip_scenario_detector = None
     active_clip_scenario_match = None
@@ -1302,6 +1313,7 @@ def run_detection(
                             reason="read_failures_after_recording_window",
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            captured_at=active_captured_at,
                             live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
@@ -1345,6 +1357,7 @@ def run_detection(
                             reason="stream_lost",
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            captured_at=active_captured_at,
                             live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
@@ -1370,6 +1383,7 @@ def run_detection(
                 wait_before_reconnect(stop_requested)
                 continue
 
+            frame_time = datetime.now(timezone.utc).isoformat()
             consecutive_read_failures = 0
             display_size = frame.shape[1::-1]
             if not replay:
@@ -1584,8 +1598,9 @@ def run_detection(
                 writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps, lead_seconds=MOTION_PREROLL_SECONDS)
                 clip_path = writer.path
                 active_clip_path = clip_path
+                active_captured_at = replay_capture_at or frame_time
                 if upload_on_motion:
-                    start_metadata(clip_path)
+                    start_metadata(clip_path, active_captured_at)
                 active_clip_objects = set(relevant_objects)
                 active_clip_scenario_detector = None if upload_on_motion else ScenarioDetector(window_seconds=CLIP_SECONDS, cooldown_seconds=0)
                 active_clip_scenario_match = None
@@ -1678,7 +1693,7 @@ def run_detection(
                                 object_recorder.detector.submit(
                                     object_recorder.camera, frame, loop_now, motion_boxes, **instant_options)
                         instant_options["submit_instant"] = False
-                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at, jpeg=jpeg, **instant_options)
+                    checks = object_recorder.observe(frame, loop_now, bool(writer is not None or motion_detected), motion_boxes if motion_detected and object_main_stream is None else None, captured_at=replay_capture_at or frame_time, jpeg=jpeg, **instant_options)
                     if replay and checks and replay_check_callback:
                         replay_check_callback(checks)
                     if object_result_callback:
@@ -1751,6 +1766,7 @@ def run_detection(
                             trigger_id=active_trigger_id,
                             live_scenario_match=active_clip_scenario_match,
                             live_detected_objects=active_clip_objects,
+                            captured_at=active_captured_at,
                             live_detection_frame_path=active_detection_frame_path,
                             upload_on_motion=upload_on_motion,
                             status_callback=status_callback,
@@ -1792,6 +1808,7 @@ def run_detection(
                     reason="stream_stopped",
                     live_scenario_match=active_clip_scenario_match,
                     live_detected_objects=active_clip_objects,
+                    captured_at=active_captured_at,
                     live_detection_frame_path=active_detection_frame_path,
                     upload_on_motion=upload_on_motion,
                     status_callback=status_callback,

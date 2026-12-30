@@ -4,6 +4,7 @@ import http.client
 import mimetypes
 from urllib.parse import urlsplit
 
+from motion_clip_metadata import capture_utc
 from cloud_upload import CloudUploadConfig, post_json
 
 
@@ -13,7 +14,9 @@ def upload_archive(media_id, path, kind, metadata, digest, size, config=None):
         return False
     mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
     md5 = base64.b64encode(digest).decode('ascii')
+    stamp = capture_utc(metadata.get('detections') or {})
     details = post_json(config, '/archive/uploads', {
+        **({'captured_at': stamp} if stamp else {}),
         'media_id': media_id, 'kind': kind, 'filename': path.name,
         'content_type': mime, 'size_bytes': size, 'content_md5': md5, 'metadata': metadata,
     })
