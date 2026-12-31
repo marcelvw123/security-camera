@@ -80,7 +80,9 @@ button:disabled{opacity:.45;cursor:default}
 .controls{gap:6px}
 .controls button{min-width:40px}
 #refresh{background:var(--mint);color:#06281f;border-color:transparent;font-weight:650}
-#overview{margin:23px 0 22px;background:linear-gradient(110deg,#11273a,#0f1f30);border:1px solid var(--line);border-radius:18px;padding:20px 24px}
+#overview{margin:14px 0}
+#toggleOverview{background:none;color:var(--mint);padding:0;border:0}
+#overviewBody{margin-bottom:18px;background:linear-gradient(110deg,#11273a,#0f1f30);border:1px solid var(--line);border-radius:18px;padding:20px 24px}
 #counts{display:flex;flex-wrap:wrap;gap:12px 40px}
 #counts strong{font-size:26px;margin-right:8px;vertical-align:middle}
 #counts span{color:#b7cadd;font-size:14px}
@@ -108,7 +110,12 @@ time{font-weight:600;letter-spacing:.25px}
 .track:after{content:"";position:absolute;left:3px;top:22px;width:10px;height:10px;background:var(--mint);box-shadow:0 0 0 5px #173735;border-radius:50%}
 .alert .track:after{background:var(--amber);box-shadow:0 0 0 5px #3f3224}
 details,.notice{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow-wrap:anywhere}
-summary{padding:15px 18px;cursor:pointer;list-style:none;flex-wrap:nowrap}
+summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:12px 16px;cursor:pointer;list-style:none}
+summary.withFrame{grid-template-columns:clamp(190px,32%,300px) minmax(0,1fr) auto}
+.still{width:100%;aspect-ratio:16/9;object-fit:contain;background:#040b12;border-radius:8px;display:block}
+.cameraName{font-size:16px;font-weight:600}
+.block .flag{display:block;font-size:13px}
+.detailHead{margin:4px 0 14px}
 summary::-webkit-details-marker{display:none}
 summary:after{content:"⌄";color:var(--muted);font-size:20px;align-self:center}
 details[open]>summary:after{transform:rotate(180deg)}
@@ -142,7 +149,7 @@ main{padding-top:20px}
 #camera{flex-basis:100%;max-width:100%}
 #counts{display:grid;grid-template-columns:1fr 1fr;gap:5px}
 #counts strong{font-size:21px}
-#overview{padding:15px}
+#overviewBody{padding:15px}
 #bars{gap:2px}
 .entry{grid-template-columns:18px minmax(0,1fr)}
 .entry>time{grid-column:2;padding:2px 0 7px;font-size:13px}
@@ -151,6 +158,9 @@ main{padding-top:20px}
 .track:before{left:4px}
 .entry:first-child .track:before{top:10px}
 summary,.content{padding-left:12px;padding-right:12px}
+summary.withFrame{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.still{grid-column:1/-1}
+.cameraName{font-size:14px}
 }
 </style></head>
 <body>
@@ -166,10 +176,11 @@ summary,.content{padding-left:12px;padding-right:12px}
 <button id="refresh">Refresh</button>
 </div></div>
 <section id="overview" hidden aria-label="Daily overview">
-<div id="counts"></div>
+<button id="toggleOverview" aria-expanded="false" aria-controls="overviewBody">Daily overview ▾</button>
+<div id="overviewBody" hidden><div id="counts"></div>
 <div id="bars" aria-label="Activities by start hour"></div>
 <div id="axis"></div><div class="row" id="range"><small>Activity starts by hour · SAST</small><button hidden id="clearHour">Show all hours</button></div>
-</section>
+</div></section>
 <div class="row"><h2 id="heading">Activities</h2>
 <div class="filters">
 <select id="camera" aria-label="Camera"><option value="">All cameras</option></select>
@@ -313,13 +324,21 @@ function addEvents(content,a){
     tools.hidden=tools.childElementCount===1;
   };
 }
+function previewFrame(media){
+  // Use only a still belonging to this activity. Never start a video conversion here.
+  const flagged=media.find(m=>m.source==='clip'&&m.flagged===true);
+  const image=media.find(m=>m.kind==='image'&&m.source==='archive');
+  const clip=flagged||media.find(m=>m.source==='clip'&&m.flagged===false);
+  if(!flagged&&image)return mediaURL(image);
+  return clip?'/api/clip-assessments/'+clip.id+'/frames/1':null;
+}
 function card(a){
   const wrap=node('article',undefined,'entry'+(a.flaggedClips?' alert':''));
   const details=node('details'),summary=node('summary'),block=node('div',undefined,'block');
   const types=[...new Set(a.events.map(e=>names[e.type]||'Observation'))];
   const title=types.slice(0,2).join(' · ')+(types.length>2?' +'+(types.length-2):'');
   const marks=node('div',undefined,'badges');
-  marks.append(node('span',a.camera,'pill'),node('span',plural(a.events.length,'event')),
+  marks.append(node('span',plural(a.events.length,'event')),
     node('span',plural(eventsOf(a).length,'observation')));
   const media=eventsOf(a).flatMap(o=>o.evidence).filter(mediaURL);
   const clips=media.filter(m=>m.kind!=='image').length;
@@ -327,13 +346,29 @@ function card(a){
   if(clips)marks.append(node('span',plural(clips,'clip'),'pill'));
   if(images)marks.append(node('span',plural(images,'image'),'pill'));
   if(a.flaggedClips)marks.append(node('span',plural(a.flaggedClips,'flagged clip'),'flag'));
-  block.append(node('div',title,'title'),marks);
-  if(time(a.firstObservedAt)!==time(a.lastObservedAt))block.append(node('small',interval(a)));
+  const url=previewFrame(media);
+  if(url){
+    const img=node('img',undefined,'still');
+    img.alt='Activity frame';img.loading='lazy';img.decoding='async';
+    img.onerror=()=>{img.remove();summary.classList.remove('withFrame');};
+    summary.classList.add('withFrame');
+    summary.append(img);img.src=url;
+  }
+  const camera=a.camera.replace(/ (?:Main|Sub) Stream \(\d+, [^)]+\)$/i,'');
+  block.append(node('span',camera,'cameraName'));
+  if(camera!==a.camera)marks.prepend(node('span',a.camera));
+  if(a.flaggedClips)block.append(node('span','Flagged','flag'));
   summary.append(block);
   const content=node('div',undefined,'content');
   details.append(summary,content);
   details.addEventListener('toggle',()=>{
-    if(details.open&&!content.childElementCount)addEvents(content,a);
+    if(details.open&&!content.childElementCount){
+      const head=node('div',undefined,'detailHead');
+      head.append(node('div',title,'title'),marks);
+      if(a.firstObservedAt!==a.lastObservedAt)head.append(node('small',interval(a)));
+      content.append(head);
+      addEvents(content,a);
+    }
     if(!details.open){
       if(activePlayer&&content.contains(activePlayer.slot))stopPlayback();
       content.replaceChildren();
@@ -410,6 +445,12 @@ async function load(day){
 }
 for(let i=0;i<24;i+=3)$('axis').append(node('span',String(i).padStart(2,'0')+':00'));
 for(const id of ['filter','camera','order'])$(id).onchange=()=>{hour=null;limit=40;render();};
+$('toggleOverview').onclick=()=>{
+  const body=$('overviewBody'),toggle=$('toggleOverview');
+  body.hidden=!body.hidden;
+  toggle.setAttribute('aria-expanded',String(!body.hidden));
+  toggle.textContent=body.hidden?'Daily overview ▾':'Daily overview ▴';
+};
 $('clearHour').onclick=()=>{hour=null;render();};
 $('more').onclick=()=>{limit+=40;render();};
 $('day').onchange=()=>load($('day').value);
