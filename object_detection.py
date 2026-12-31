@@ -14,6 +14,7 @@ from detector_geometry import archive_record, preview_pixels, project_regions, r
 from motion_view import MotionView
 from gate_view import GateView
 from motion_preroll import ClipFinalizer
+from moving_object_gate import MovingObjectGate
 
 
 def live_model_path(root):
@@ -320,7 +321,8 @@ def process_motion_frame(model, frame, regions, excluded_areas=()):
     if excluded_areas:
         full = [item for item in full
                 if not detection_center_excluded(item['box'], frame.shape, excluded_areas)]
-    details = {'motion_regions': regions, 'full_frame_detections': full,
+    details = {'motion_regions': regions, 'motion_frame_size': frame.shape[1::-1],
+               'full_frame_detections': full,
                'combined': full, 'full_frame_ran': True}
     return [(item['label'], item['box'], item['confidence']) for item in full], details
 
@@ -409,6 +411,7 @@ class ObjectClipRecorder:
         self.finalizer = ClipFinalizer()
         self.last_motion_event = {}
         self.priority_area_gate = PriorityAreaGate()
+        self.vehicle_gate = MovingObjectGate()
         self.writer = None
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
@@ -433,11 +436,27 @@ class ObjectClipRecorder:
             timestamp, _width, detections = result[:3]
             captured = result[3] if len(result) > 3 else None
             crop_result = result[4] if len(result) > 4 else None
-            labels = [d[0] for d in detections]
-            boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
             decisions = []
-            events = self.priority_area_gate.update(areas, timestamp, crop_result or {})
-            full = (crop_result or {}).get('full_frame_detections', boxes) if (crop_result or {}).get('full_frame_ran') else []
+            details = crop_result or {}
+            events = self.priority_area_gate.update(areas, timestamp, details)
+            boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
+            # Raw detections and the TV overlay stay intact. Match in the original
+            # inference geometry, before the display rescale used for evidence.
+            raw = details.get('full_frame_detections', boxes)
+            if any(item['label'] in VEHICLES for item in raw):
+                width, height = details.get('motion_frame_size', (captured if captured is not None else frame).shape[1::-1])
+                tracks = self.vehicle_gate.observe(raw, details.get('motion_regions', ()),
+                                                   timestamp, width, height)
+                moving = {t['index'] for t in tracks if t['label'] in VEHICLES and t['qualified']}
+                boxes = [box for i, box in enumerate(boxes) if box['label'] not in VEHICLES or i in moving]
+                for track in tracks:
+                    if track['label'] in VEHICLES and not track['qualified']:
+                        decisions.append(f"{track['label']} ignored: {track['reason']}")
+                crop_result = {**details, 'moving_gate': [
+                    {**item, 'qualified': item['label'] not in VEHICLES or i in moving}
+                    for i, item in enumerate(raw)]}
+            labels = [box['label'] for box in boxes]
+            full = boxes if details.get('full_frame_ran') else []
             for item in full:
                 label = item.get('label')
                 category = 'vehicle' if label in VEHICLES else label

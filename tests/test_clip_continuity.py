@@ -32,7 +32,7 @@ class ContinuityTests(unittest.TestCase):
     def test_real_object_mp4_after_nine_second_and_five_second_stalls(self):
         from security_camera_core import create_video_writer
         detector = MagicMock()
-        detector.take.return_value = (100., 64, [('car', [0, 0, 10, 10], .9)],
+        detector.take.return_value = (100., 64, [('person', [0, 0, 10, 10], .9)],
                                       image(5), {'full_frame_ran': True})
         with tempfile.TemporaryDirectory() as directory:
             recorder = ObjectClipRecorder(detector, 'test', directory, create_video_writer,
@@ -96,7 +96,7 @@ class ContinuityTests(unittest.TestCase):
     def test_compressed_burst_and_background_close(self):
         from motion_clip_metadata import load_metadata
         detector = MagicMock()
-        detector.take.return_value = (1., 64, [('car', [1, 2, 3, 4], .8)],
+        detector.take.return_value = (1., 64, [('person', [1, 2, 3, 4], .8)],
                                       image(10), {'full_frame_ran': True})
         entered, release = threading.Event(), threading.Event()
         target = MagicMock()

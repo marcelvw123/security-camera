@@ -65,11 +65,17 @@ class ObjectClipTests(unittest.TestCase):
         captured = np.zeros((100, 100, 3), np.uint8)
         current = np.full_like(captured, 255)
         detector.take.return_value = (1, 100, [detection('car', 20, y=30, w=40, h=40)],
-                                      captured, {'full_frame_ran': True, 'captured_at': '2026-12-31T07:00:00+02:00'})
+                                      captured, {'full_frame_ran': True, 'motion_regions': [(20,30,40,40)], 'captured_at': '2026-12-31T07:00:00+02:00'})
         with tempfile.TemporaryDirectory() as directory, patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path = Path(directory) / 'clip.mp4'
             recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(),
                                           MagicMock(), MagicMock(), min_free_bytes=0)
+            detector.take.side_effect = [
+                (0, 100, [detection('car', 10, y=30, w=40, h=40)], captured,
+                 {'full_frame_ran': True, 'motion_regions': [(10,30,40,40)]}),
+                detector.take.return_value]
+            recorder.observe(current, 0, motion_active=True)
+            writer.assert_not_called()
             checks = recorder.observe(current, 16, motion_active=False)
             self.assertEqual(len(checks), 1)
             self.assertEqual(checks[0][0], 1)

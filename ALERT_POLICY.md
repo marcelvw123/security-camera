@@ -10,9 +10,11 @@ Run `python -m scripts.replay_alerts --output /tmp/camera-replay-results.json` o
 
 Label a still image or play a clip and choose **Label this frame**. Save the objects in the frame or mark it as reviewed with no target objects. The runner compares labels with the detector's boxes at 0.5 intersection over union. It reports matched, missed, and extra objects. Unreviewed cases are skipped.
 
-Camera motion triggers one full-frame YOLO11n scan. A detected person or vehicle can start an object clip even when motion occurred elsewhere in the frame. For example, a parked car may appear in an object clip when a tree moves.
+Camera motion triggers a full-frame scan. People can start a recording anywhere the detector runs. A vehicle needs two samples within four seconds, each with motion covering at least 5% of its box. Its centre must move at least 1.5% in normalized frame coordinates, three pixels and 10% of the shorter box dimension. Each confirmed move resets the reference position. Single sightings and slow or distant vehicles may be missed.
 
-People and vehicles can start recordings anywhere the detector runs. WhatsApp person alerts follow the existing clip upload workflow. Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
+Unconfirmed vehicles remain visible in raw analysis and the TV overlay. They cannot start object clips, save detection images, add vehicle labels to motion recordings or trigger alerts. Independent camera motion recording continues. A person near a parked vehicle still follows the normal person rules.
+
+WhatsApp person alerts follow the existing clip upload workflow. Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
 
 ## Shared replay scenarios
 

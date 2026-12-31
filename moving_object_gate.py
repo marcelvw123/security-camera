@@ -1,4 +1,4 @@
-"""Experimental motion-backed object tracking; never sends alerts itself."""
+"""Motion-backed object tracking; never sends alerts itself."""
 import math
 
 VEHICLES = {'car', 'truck', 'bus', 'motorcycle'}
@@ -80,6 +80,11 @@ class MovingObjectGate:
                 index = len(self.tracks)-1
             used.add(index)
             minimum_person_travel = max(3, .15 * (y2-y1))
+            # Vehicle displacement must start with recent motion on this box.
+            # Repeated background scans cannot keep an old origin alive.
+            if category == 'vehicle' and overlap >= self.min_overlap:
+                if timestamp - track.get('origin_time', float('-inf')) > self.max_gap:
+                    track.update(origin=center, origin_time=timestamp, overlap_samples=0)
             if overlap >= self.min_overlap:
                 track['overlap_samples'] += 1
                 track['last_overlap'] = (timestamp, center)
@@ -102,11 +107,15 @@ class MovingObjectGate:
                 reason = 'moving object confirmed by image motion'
             elif track['overlap_samples'] < 2:
                 reason = 'awaiting second motion-backed observation'
-            elif category == 'vehicle' and travel < self.min_displacement:
+            elif category == 'vehicle' and (travel < self.min_displacement
+                                            or travel_pixels < max(3, .10 * min(x2-x1, y2-y1))):
                 reason = 'vehicle displacement below threshold'
             else:
                 reason = 'moving object confirmed'
-            output.append({'label': label, 'box': list(box), 'qualified': reason.startswith('moving object confirmed'),
+            if category == 'vehicle' and reason.startswith('moving object confirmed'):
+                # A vehicle that has stopped must earn its next movement again.
+                track.update(origin=center, origin_time=timestamp, overlap_samples=1)
+            output.append({'index': detection_index, 'label': label, 'box': list(box), 'qualified': reason.startswith('moving object confirmed'),
                            'reason': reason, 'motion_overlap': round(overlap, 3),
                            'motion_samples': motion_samples, 'displacement': round(travel, 4),
                            'person_track_moved': category == 'person' and motion_samples >= 2

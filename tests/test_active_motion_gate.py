@@ -111,3 +111,80 @@ class ActiveMotionGateTests(unittest.TestCase):
             recorder=ObjectClipRecorder(detector,'camera',directory,MagicMock(),MagicMock(),MagicMock(),0)
             recorder.observe(np.zeros((100,100,3),np.uint8),1,False, instant_areas=[[0,0,1,1]])
             detector.submit.assert_not_called()
+
+class LiveVehicleTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.detector = MagicMock()
+        self.factory = MagicMock()
+        self.frame = np.zeros((100, 200, 3), np.uint8)
+        self.recorder = ObjectClipRecorder(self.detector, 'cam', folder.name, self.factory,
+                                           MagicMock(), MagicMock(), 0, send_alerts=False)
+        self.recorder.save_evidence = MagicMock(return_value='frame.jpg')
+        self.overlay = MagicMock()
+        self.path = Path(folder.name) / 'clip.mp4'
+
+    def sample(self, t, x, label='car', person=False, regions=None):
+        boxes = [(label, [x, 20, x+50, 60], .9)]
+        details = {'full_frame_ran': True, 'motion_regions': regions or [(0, 0, 200, 100)],
+                   'captured_at': '2026-12-31T12:00:00+02:00'}
+        areas = [[0, 0, 1, 1]]
+        if person:
+            boxes.append(('person', [30, 5, 45, 80], .9))
+            details.update(instant_areas=areas,
+                           instant_people_by_area=[[{'label':'person', 'box':boxes[-1][1]}]])
+        self.detector.take.return_value = t, 200, boxes, self.frame, details
+        return self.recorder.observe(self.frame, t, True, instant_areas=areas,
+                                     overlay_callback=self.overlay)[0]
+
+    def test_parked_vehicle_kept_in_preview_only(self):
+        for t in (1, 2, 3, 31, 3600, 3601):
+            result = self.sample(t, 20+t%2, 'bus' if t%2 else 'car')
+            self.assertEqual(result[1:4], ([], None, []))
+            self.assertFalse(result[-1]['moving_gate'][0]['qualified'])
+        self.assertEqual(self.overlay.call_count, 6)
+        self.recorder.save_evidence.assert_not_called()
+        self.factory.assert_not_called()
+        self.assertEqual(self.recorder.last_motion_event, {})
+
+    def test_unrelated_motion_and_stale_matches_cannot_start_a_clip(self):
+        self.sample(1, 20)
+        self.sample(4, 30, regions=[(140, 0, 30, 50)])
+        self.sample(6, 30)
+        self.factory.assert_not_called()
+        self.recorder.save_evidence.assert_not_called()
+
+    @patch('motion_preroll.AsyncPreRollWriter')
+    def test_vehicle_stops_and_moves_again(self, writer):
+        writer.return_value.path = self.path
+        self.sample(1, 20)
+        self.assertEqual(self.sample(2, 30)[1], ['car'])
+        self.factory.assert_called_once()
+        self.assertEqual(self.sample(3, 30)[1], [])
+        self.assertEqual(self.sample(4, 31)[1], [])
+        self.assertEqual(self.sample(5, 40)[1], ['car'])
+        self.assertEqual(self.recorder.save_evidence.call_count, 2)
+
+    @patch('motion_preroll.AsyncPreRollWriter')
+    def test_person_near_parked_car_still_alerts(self, writer):
+        from motion_clip_metadata import load_metadata
+        writer.return_value.path = self.path
+        self.sample(1, 20, person=True)
+        result = self.sample(2, 20, person=True)
+        self.assertEqual(result[1], ['person'])
+        self.assertEqual([e['label'] for e in result[3]], ['person'])
+        self.assertEqual(load_metadata(self.path)['objects'], ['person'])
+        self.assertEqual([b['label'] for b in self.recorder.save_evidence.call_args.args[1]], ['person'])
+
+    @patch('motion_preroll.AsyncPreRollWriter')
+    def test_moving_car_does_not_qualify_parked_car_in_same_frame(self, writer):
+        writer.return_value.path = self.path
+        for t, x in [(1, 10), (2, 20)]:
+            detections = [('car', [120, 20, 170, 60], .95), ('car', [x, 20, x+50, 60], .9)]
+            self.detector.take.return_value = t, 200, detections, self.frame, {
+                'full_frame_ran': True, 'motion_regions': [(0, 0, 200, 100)]}
+            check = self.recorder.observe(self.frame, t, True)[0]
+        self.assertEqual(check[1], ['car'])
+        self.assertEqual([b['box'] for b in self.recorder.save_evidence.call_args.args[1]],
+                         [[20, 20, 70, 60]])

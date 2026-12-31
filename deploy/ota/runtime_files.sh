@@ -7,7 +7,7 @@ runtime_files=(
   hikvision/LICENSE hikvision/bridge.js hikvision/digest.js hikvision/discover.js
   hikvision/hikcrypt.js hikvision/rtsp.js hikvision_capture.py main_stream_frames.py
   motion_clip_metadata.py motion_crop.py motion_difference.py motion_preroll.py
-  motion_shadow.py motion_view.py network_guess.py notification_scenarios.py
+  motion_shadow.py motion_view.py moving_object_gate.py network_guess.py notification_scenarios.py
   object_alerts.py object_detection.py replay_frame_transfer.py replay_object_checks.py
   replay_scenarios_client.py replay_url.py runtime_warnings.py security_camera_core.py
   tv_kiosk.py tv_view.py video_compat.py web_discovery.py webapp.py
