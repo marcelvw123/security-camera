@@ -81,6 +81,10 @@ summary:hover{background:#ffffff05;border-radius:14px}
 .badges{margin-top:4px;gap:5px 14px;font-size:13px;color:var(--muted)}
 .pill{border-radius:6px;background:#1a3741;color:#92efdf;padding:3px 9px;font-size:12px}
 .content{padding:0 18px 12px}
+.mediaTools{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 0 14px}
+.mediaTools .jump{color:var(--amber);border-color:#735831}
+.mediaTools .expand{color:var(--mint);margin-right:auto}
+.media .highlight{outline:2px solid var(--amber);outline-offset:3px;border-radius:8px}
 .event{padding:12px 0;border-top:1px solid var(--line);font-size:14px;gap:6px 14px}
 .event time{color:var(--mint)}
 .evidence{width:100%;display:flex;flex-wrap:wrap;gap:8px 14px;font-size:13px}
@@ -209,7 +213,7 @@ function recording(url,caption){
   };
   return slot;
 }
-function addMedia(holder,url,isVideo,caption){
+function mediaFigure(url,isVideo,caption){
   const figure=node('figure'),media=isVideo?recording(url,caption):node('img');
   if(!isVideo){
     media.alt=caption;media.loading='lazy';
@@ -218,9 +222,13 @@ function addMedia(holder,url,isVideo,caption){
   }
   const link=node('a',caption+' ↗');
   link.href=url;link.target='_blank';link.rel='noopener noreferrer';
-  const label=node('figcaption');label.append(link);figure.append(media,label);holder.append(figure);
+  const label=node('figcaption');label.append(link);figure.append(media,label);return figure;
 }
 function addEvents(content,a){
+  const tools=node('div',undefined,'mediaTools'),expand=node('button',undefined,'expand');
+  const pending=[];
+  tools.append(expand);
+  content.append(tools);
   for(const e of a.events){
     const row=node('div',undefined,'event');
     row.append(node('time',interval(e)),node('b',names[e.type]||'Observation'),node('small',plural(e.observations.length,'observation')));
@@ -230,20 +238,43 @@ function addEvents(content,a){
       if(!url)continue;
       const isVideo=item.kind!=='image';
       const caption=time(o.at)+' · '+(isVideo?'Recording':'Image')+(item.flagged===true?' · Flagged':'');
-      items.push([url,isVideo,caption]);
+      items.push({args:[url,isVideo,caption],flagged:item.flagged===true,at:o.at});
       if(item.source==='clip' && item.flagged!==null)
-        items.push(['/api/clip-assessments/'+item.id+'/frames/1',false,time(o.at)+' · Assessment frame']);
+        items.push({args:['/api/clip-assessments/'+item.id+'/frames/1',false,time(o.at)+' · Assessment frame']});
     }
     if(items.length){
-      const more=node('button','Show more media');
-      function showMedia(){
-        for(const args of items.splice(0,2))addMedia(gallery,...args);
-        more.hidden=!items.length;
-      }
-      more.onclick=showMedia;showMedia();row.append(gallery,more);
+      items.forEach(({args,flagged,at},index)=>{
+        if(index>=2&&!flagged){
+          // Insert at the original position without reloading a playing video.
+          const marker=document.createComment('media');
+          gallery.append(marker);
+          pending.push(()=>marker.replaceWith(mediaFigure(...args)));
+          return;
+        }
+        const figure=mediaFigure(...args);
+        gallery.append(figure);
+        if(flagged){
+          figure.classList.add('highlight');
+          const jump=node('button','Flagged · '+time(at),'jump');
+          jump.onclick=()=>{
+            figure.scrollIntoView({block:'center'});
+            figure.querySelector('button,video,a')?.focus({preventScroll:true});
+          };
+          tools.append(jump);
+        }
+      });
+      row.append(gallery);
     }else row.append(node('small','No media attached'));
     content.append(row);
   }
+  tools.hidden=!pending.length&&tools.childElementCount===1;
+  expand.hidden=!pending.length;
+  expand.textContent='Show all media ('+pending.length+' more)';
+  expand.onclick=()=>{
+    for(const reveal of pending.splice(0))reveal();
+    expand.hidden=true;
+    tools.hidden=tools.childElementCount===1;
+  };
 }
 function card(a){
   const wrap=node('article',undefined,'entry'+(a.flaggedClips?' alert':''));
