@@ -1,4 +1,5 @@
 """Find completed media and archive it without blocking camera capture."""
+from datetime import datetime
 import logging
 import threading
 import time
@@ -10,7 +11,12 @@ from motion_clip_metadata import load_metadata, metadata_path, write_metadata
 
 
 class ArchiveManager:
-    def __init__(self, database, folders, transport=upload_archive, alert_status=None, alerts_enabled=True):
+    def __init__(self, database, folders, transport=upload_archive, alert_status=None, alerts_enabled=True, capture_from=None):
+        self.capture_from = None
+        if capture_from is not None:
+            self.capture_from = datetime.fromisoformat(capture_from.replace('Z', '+00:00'))
+            if self.capture_from.tzinfo is None:
+                raise ValueError('Archive cutoff requires a timezone')
         self.outbox = ArchiveOutbox(database)
         self.folders = {kind: Path(folder) for kind, folder in folders.items()}
         self.transport = transport
@@ -18,6 +24,17 @@ class ArchiveManager:
         self.alerts_enabled = alerts_enabled
         self.stop_event = threading.Event()
         self.thread = None
+
+    def eligible(self, data):
+        if self.capture_from is None:
+            return True
+        if not data or not data.get('camera') or not isinstance(data.get('captured_at'), str):
+            return False
+        try:
+            captured = datetime.fromisoformat(data['captured_at'].replace('Z', '+00:00'))
+            return captured.tzinfo is not None and captured >= self.capture_from
+        except ValueError:
+            return False
 
     def recover_interrupted(self):
         # Called once before camera workers start; no current writer owns these files.
@@ -28,7 +45,7 @@ class ArchiveManager:
             for sidecar in folder.glob('*.detections.json'):
                 clip = Path(str(sidecar)[:-len('.detections.json')])
                 data = load_metadata(clip)
-                if clip.is_file() and data and data.get('recording'):
+                if clip.is_file() and data and self.eligible(data) and data.get('recording'):
                     data['recording'] = False
                     data['interrupted'] = True
                     write_metadata(clip, data)
@@ -43,7 +60,7 @@ class ArchiveManager:
                     continue
                 try:
                     data = load_metadata(path)
-                    if data and data.get('recording'):
+                    if not self.eligible(data) or (data and data.get('recording')):
                         continue
                     # A newly created writer may not yet have written its sidecar.
                     if kind != 'image' and data is None and (metadata_path(path).exists() or now - path.stat().st_mtime < 120):

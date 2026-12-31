@@ -40,3 +40,16 @@ class ActivityPageTests(unittest.TestCase):
         archive.return_value = {'day':'2026-12-31','activities':[],'counts':{'skipped':0}}
         content = self.get(url).send_assessment_content.call_args.args[0]
         self.assertEqual(json.loads(content), archive.return_value)
+
+    @patch('webapp.archive_request')
+    def test_read_link_is_scoped_and_not_cached(self, archive):
+        clip = 'clip_12345678-1122-3344-5566-123456789012'
+        self.get('/api/activity-clip/bad').send_error.assert_called_once_with(404)
+        self.get('/api/activity-clip/' + clip, 'cross-site').send_error.assert_called_once_with(403)
+        archive.assert_not_called()
+        archive.return_value = {'read_url':'https://example.test/clip'}
+        h = self.get('/api/activity-clip/' + clip)
+        archive.assert_called_once_with('/activities/clips/' + clip + '/read', timeout=12)
+        h.send_response.assert_called_once_with(302)
+        h.send_header.assert_any_call('Cache-Control','no-store')
+        self.assertNotIn('href="/activities" target="_blank"', webapp.INDEX_HTML)

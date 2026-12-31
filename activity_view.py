@@ -84,6 +84,10 @@ summary:hover{background:#ffffff05;border-radius:14px}
 .event{padding:12px 0;border-top:1px solid var(--line);font-size:14px;gap:6px 14px}
 .event time{color:var(--mint)}
 .evidence{width:100%;display:flex;flex-wrap:wrap;gap:8px 14px;font-size:13px}
+.media{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px}
+.media figure{margin:0;max-width:580px;min-width:0}
+.media video,.media img{display:block;width:100%;max-height:345px;object-fit:contain;border-radius:8px;background:#040b12;aspect-ratio:16/9}
+.media figcaption{font-size:12px;color:var(--muted);margin:5px 0}
 .notice{padding:34px;text-align:center;color:#bbcad9}
 #more{display:block;margin:20px auto}
 [hidden]{display:none!important}
@@ -133,7 +137,7 @@ summary,.content{padding-left:12px;padding-right:12px}
 <option value="candidate">Diagnostics</option></select>
 <select id="order" aria-label="Time order"><option value="new">Newest first</option><option value="old">Oldest first</option></select>
 </div></div>
-<p id="status" role="status"></p>
+<p id="status" role="status">Loading timeline…</p><noscript>Enable JavaScript to view activities.</noscript>
 <div id="feed"></div><button id="more" hidden>Show more</button>
 </main>
 <script>
@@ -159,23 +163,49 @@ function interval(v){
   const start=time(v.firstObservedAt),end=time(v.lastObservedAt);
   return start===end?start:start+' – '+end;
 }
+function mediaURL(item){
+  if(item.source==='archive' && /^[0-9a-f-]{36}$/i.test(item.id))
+    return '/archive-media/'+item.id;
+  if(item.source==='clip' && /^clip_[0-9a-f-]{36}$/i.test(item.id))
+    return '/api/activity-clip/'+item.id;
+  return null;
+}
+function addMedia(holder,url,isVideo,caption){
+  const figure=node('figure'),media=node(isVideo?'video':'img');
+  if(isVideo){
+    media.controls=true;media.playsInline=true;media.preload='metadata';
+  }else{
+    media.alt=caption;media.loading='lazy';
+  }
+  media.addEventListener('error',()=>media.replaceWith(node('p','Media unavailable or expired.','sub')),{once:true});
+  media.src=url;
+  const link=node('a',caption+' ↗');
+  link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+  const label=node('figcaption');label.append(link);figure.append(media,label);holder.append(figure);
+}
 function addEvents(content,a){
   for(const e of a.events){
     const row=node('div',undefined,'event');
     row.append(node('time',interval(e)),node('b',names[e.type]||'Observation'),node('small',plural(e.observations.length,'observation')));
-    const links=node('div',undefined,'evidence');
+    const gallery=node('div',undefined,'media'),items=[];
     for(const o of e.observations)for(const item of o.evidence){
-      const archived=item.source==='archive' && /^[0-9a-f-]{36}$/i.test(item.id);
-      const frame=item.source==='clip' && /^clip_[0-9a-f-]{36}$/i.test(item.id) && item.flagged!==null;
-      const label=archived?(item.kind==='image'?'Image':'Recording'):frame?'Assessment frame':item.source==='clip'?'Alert clip':'Candidate';
-      const link=node(archived||frame?'a':'span',time(o.at)+' · '+label+(item.flagged===true?' · Flagged':''),item.flagged?'flag':'sub');
-      if(archived||frame){
-        link.href=archived?'/archive-media/'+item.id:'/api/clip-assessments/'+item.id+'/frames/1';
-        link.target='_blank';link.rel='noopener noreferrer';
-      }
-      links.append(link);
+      const url=mediaURL(item);
+      if(!url)continue;
+      const isVideo=item.kind!=='image';
+      const caption=time(o.at)+' · '+(isVideo?'Recording':'Image')+(item.flagged===true?' · Flagged':'');
+      items.push([url,isVideo,caption]);
+      if(item.source==='clip' && item.flagged!==null)
+        items.push(['/api/clip-assessments/'+item.id+'/frames/1',false,time(o.at)+' · Assessment frame']);
     }
-    row.append(links);content.append(row);
+    if(items.length){
+      const more=node('button','Show more media');
+      function showMedia(){
+        for(const args of items.splice(0,2))addMedia(gallery,...args);
+        more.hidden=!items.length;
+      }
+      more.onclick=showMedia;showMedia();row.append(gallery,more);
+    }else row.append(node('small','No media attached'));
+    content.append(row);
   }
 }
 function card(a){
@@ -186,13 +216,21 @@ function card(a){
   const marks=node('div',undefined,'badges');
   marks.append(node('span',a.camera,'pill'),node('span',plural(a.events.length,'event')),
     node('span',plural(eventsOf(a).length,'observation')));
+  const media=eventsOf(a).flatMap(o=>o.evidence).filter(mediaURL);
+  const clips=media.filter(m=>m.kind!=='image').length;
+  const images=media.length-clips;
+  if(clips)marks.append(node('span',plural(clips,'clip'),'pill'));
+  if(images)marks.append(node('span',plural(images,'image'),'pill'));
   if(a.flaggedClips)marks.append(node('span',plural(a.flaggedClips,'flagged clip'),'flag'));
   block.append(node('div',title,'title'),marks);
   if(time(a.firstObservedAt)!==time(a.lastObservedAt))block.append(node('small',interval(a)));
   summary.append(block);
   const content=node('div',undefined,'content');
   details.append(summary,content);
-  details.addEventListener('toggle',()=>{if(details.open&&!content.childElementCount)addEvents(content,a);});
+  details.addEventListener('toggle',()=>{
+    if(details.open&&!content.childElementCount)addEvents(content,a);
+    if(!details.open)content.replaceChildren();
+  });
   wrap.append(node('time',time(a.firstObservedAt)),node('div',undefined,'track'),details);
   return wrap;
 }
@@ -235,13 +273,14 @@ function render(){
 }
 async function load(day){
   if(!day||day>localDay()||day<'2000-01-01')day=localDay();
-  request?.abort();const controller=request=new AbortController();
+  if(request)request.abort();const controller=request=new AbortController();
   data=null;hour=null;limit=40;
   $('day').max=localDay();$('day').value=day;$('next').disabled=day===localDay();$('prev').disabled=day==='2000-01-01';
-  $('subtitle').textContent=new Date(day+'T12:00Z').toLocaleDateString('en-ZA',{timeZone:zone,dateStyle:'full'})+' · SAST';
-  history.replaceState(null,'','?date='+day);
+  $('subtitle').textContent=new Date(day+'T12:00:00Z').toLocaleDateString('en-ZA',{timeZone:zone,dateStyle:'full'})+' · SAST';
+  try{history.replaceState(null,'','?date='+day);}catch{}
   $('overview').hidden=$('more').hidden=true;$('heading').textContent='Activities';
   $('feed').replaceChildren();$('status').textContent='Loading activity…';
+  const timeout=setTimeout(()=>controller.abort(),28000);
   try{
     const response=await fetch('/api/activities?date='+day,{signal:controller.signal,cache:'no-store'});
     const result=await response.json();
@@ -257,7 +296,7 @@ async function load(day){
     if(controller!==request)return;
     data=null;$('status').textContent='Unable to load activity.';
     $('feed').replaceChildren(node('p',e.message==='Device not linked'?'This recorder is not linked to Iris. Configure the device ID, API address and token to view activities.':'Check the device connection to Iris and select Refresh to retry.','notice'));
-  }
+  }finally{clearTimeout(timeout);}
 }
 for(let i=0;i<24;i+=3)$('axis').append(node('span',String(i).padStart(2,'0')+':00'));
 for(const id of ['filter','camera','order'])$(id).onchange=()=>{hour=null;limit=40;render();};

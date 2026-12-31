@@ -296,7 +296,8 @@ SUPERVISOR_STOP = threading.Event()
 from clip_replay import ClipReplay
 CLIP_REPLAY = ClipReplay(Path.home() / 'SecurityCamera' / 'clip_tests')
 ARCHIVE_MANAGER = None
-ARCHIVE_ENABLED = os.getenv("MEDIA_ARCHIVE_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+ARCHIVE_MODE = os.getenv("MEDIA_ARCHIVE_ENABLED", "false").lower()
+ARCHIVE_ENABLED = ARCHIVE_MODE in ("1", "true", "yes", "on", "new_only")
 
 
 def configure_logging():
@@ -756,6 +757,21 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.send_html(INDEX_HTML)
         if parsed.path == "/activities":
             return self.send_html(ACTIVITY_HTML)
+        if parsed.path.startswith("/api/activity-clip/"):
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            match = re.fullmatch(r"/api/activity-clip/(clip_[0-9a-fA-F-]{36})", parsed.path)
+            if not match:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            result = archive_request(f"/activities/clips/{match[1]}/read", timeout=12)
+            url = result.get("read_url") if result else None
+            if not url or not url.startswith("https://"):
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", url)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         if parsed.path == "/api/activities":
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.send_error(HTTPStatus.FORBIDDEN)
@@ -1453,6 +1469,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         body = html.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1919,7 +1936,7 @@ INDEX_HTML = r"""<!doctype html>
     <h1>Motion Detection Console</h1>
     <div id="connectionStatus">Idle</div>
     <div id="healthStatus" role="status"></div>
-    <a href="/activities" target="_blank" rel="noopener">Activity timeline</a>
+    <a href="/activities">Activity timeline</a>
     <a href="/tv" target="_blank" rel="noopener">TV mode</a>
     <a href="/api/diagnostics/export">Download diagnostics</a>
     <button id="connectionOpen" class="secondary" type="button">Connection settings</button>
@@ -3374,9 +3391,12 @@ def main(argv=None):
     import object_alerts
     if ARCHIVE_ENABLED:
         from archive_manager import ArchiveManager
-        ARCHIVE_MANAGER = ArchiveManager(Path.home() / '.local/state/securitycamera/archive.db',
+        new_only = ARCHIVE_MODE == 'new_only'
+        queue = 'archive-new.db' if new_only else 'archive.db'
+        ARCHIVE_MANAGER = ArchiveManager(Path.home() / '.local/state/securitycamera' / queue,
             {'motion': OUTPUT_DIR, 'object': OBJECT_OUTPUT_DIR,
              'image': OBJECT_OUTPUT_DIR / 'detection_frames'},
+            capture_from=os.environ['MEDIA_ARCHIVE_FROM_UTC'] if new_only else None,
             alert_status=object_alerts.get_outbox().status,
             alerts_enabled=os.getenv('WHATSAPP_OBJECT_ALERTS_ENABLED', '').lower() in ('1', 'true', 'yes', 'on'))
         ARCHIVE_MANAGER.recover_interrupted()

@@ -53,3 +53,22 @@ class ArchiveManagerTests(unittest.TestCase):
             manager.scan()
             self.assertEqual(manager.outbox.process_one(manager.transport), 'verified')
             self.assertFalse(clip.exists())
+
+class NewArchiveTests(unittest.TestCase):
+    def test_new_only_uses_explicit_capture_times_and_preserves_old_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new, unknown = [root/name for name in ('old.mp4', 'new.mp4', 'unknown.mp4')]
+            for f in [old, new, unknown]:
+                f.write_bytes(b'video')
+            start_metadata(old, '2026-12-31T11:59:59+02:00', camera='Gate')
+            start_metadata(new, '2026-12-31T12:00:01+02:00', camera='Gate', recording=False)
+            manager = ArchiveManager(root/'queue.db', {'motion':root}, capture_from='2026-12-31T10:00:00Z')
+            manager.recover_interrupted()
+            manager.scan(now=9999999999)
+            self.assertTrue(json.loads(Path(str(old)+'.detections.json').read_text())['recording'])
+            self.assertEqual(manager.outbox.counts(), {'pending':1, 'failed':0, 'retained':0})
+            self.assertEqual(manager.outbox.process_one(lambda _,path,*args: path == new.resolve()),'verified')
+            self.assertTrue(old.exists() and unknown.exists())
+            self.assertFalse(new.exists())
+            self.assertFalse(manager.eligible({'captured_at':'2026-12-31T11:00:00','camera':'Gate'}))
