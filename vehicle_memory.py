@@ -31,7 +31,20 @@ def _overlap(a, b):
     return intersection / (area(a)+area(b)-intersection)
 
 
+def _partial_view(a, b):
+    # Zoom can return just one end of a parked vehicle. Treat nested boxes
+    # as the same spot only if their ground contact and one side stay fixed.
+    w = min(a[2]-a[0], b[2]-b[0])
+    h = min(a[3]-a[1], b[3]-b[1])
+    return (abs(a[3]-b[3]) <= .10*h
+            and min(abs(a[0]-b[0]), abs(a[2]-b[2])) <= .12*w
+            and abs((a[2]-a[0])-(b[2]-b[0])) >= .25*w
+            and min(a[3]-a[1], b[3]-b[1]) >= .5 * max(a[3]-a[1], b[3]-b[1]))
+
+
 def _same_position(a, b):
+    if _partial_view(a, b):
+        return True
     # Fixed anchors prevent gradual movement being absorbed as detector jitter.
     for k in (0, 1):
         delta = abs(a[k]+a[k+2]-b[k]-b[k+2])/2
@@ -136,9 +149,14 @@ class VehicleMemory:
                     dirty = True
                     continue
             retained.append(p)
-        for i, box in current.items():
-            if i in used:
+        # A zoom and a full-frame detection can describe the same vehicle.
+        # Prefer a matched track, then the wider view for a new position.
+        for i in sorted(current, key=lambda k: current[k][2]-current[k][0], reverse=True):
+            box = current[i]
+            if i in used or any(detections[j]['label'] == detections[i]['label']
+                                and _partial_view(box, current[j]) for j in used):
                 continue
+            used.add(i)
             p = dict(box=box, label=detections[i]['label'], first=now, since=now, last=now,
                      stationary=False, misses=0, missing_since=None)
             retained.append(p)

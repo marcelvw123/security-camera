@@ -55,6 +55,28 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(self.scan(32, vehicle()), {})
         self.assertEqual(self.memory.history, [])
 
+    def test_vanwyks_alternating_full_and_partial_bus(self):
+        full = dict(label='bus', box=[440, 139, 951, 327])
+        part = dict(label='bus', box=[443, 195, 637, 329])
+        for first, second in [(full, part), (part, full)]:
+            memory = VehicleMemory(self.db, str(first['box']))
+            for t in range(0, 361, 10):
+                item = first if t % 20 == 0 else second
+                self.assertEqual(memory.observe([item], 1280, 720, t, 'front'), {})
+            self.assertTrue(memory.positions[0]['stationary'])
+            self.assertEqual(memory.history, [])
+            moved = dict(label='bus', box=[510, 195, 704, 329])
+            self.assertEqual(memory.observe([moved], 1280, 720, 362, 'front'), {0: 'moved'})
+
+    def test_zoom_duplicate_does_not_create_an_arrival(self):
+        full = dict(label='bus', box=[436, 136, 952, 337])
+        part = dict(label='bus', box=[442, 196, 630, 331])
+        other = dict(label='bus', box=[970, 196, 1170, 331])
+        for t, items in enumerate(([part, full], [part], [full, part]), start=1):
+            self.assertEqual(self.memory.observe(items, 1280, 720, t, 'front'), {})
+            self.assertEqual(len(self.memory.positions), 1)
+        self.assertEqual(self.memory.observe([part, full, other], 1280, 720, 4, 'front'), {2: 'arrived'})
+
     def test_rolling_vehicle_releases_old_position(self):
         self.scan(1, vehicle(), vehicle(400))
         for t in range(2, 5):
