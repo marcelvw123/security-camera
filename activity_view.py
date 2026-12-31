@@ -87,6 +87,7 @@ summary:hover{background:#ffffff05;border-radius:14px}
 .media{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px}
 .media figure{margin:0;max-width:580px;min-width:0}
 .media video,.media img{display:block;width:100%;max-height:345px;object-fit:contain;border-radius:8px;background:#040b12;aspect-ratio:16/9}
+.media .play{width:100%;aspect-ratio:16/9;background:#071421;color:var(--mint);font-weight:650}
 .media figcaption{font-size:12px;color:var(--muted);margin:5px 0}
 .notice{padding:34px;text-align:center;color:#bbcad9}
 #more{display:block;margin:20px auto}
@@ -170,15 +171,51 @@ function mediaURL(item){
     return '/api/activity-clip/'+item.id;
   return null;
 }
+let activePlayer;
+function stopPlayback(){
+  if(!activePlayer)return;
+  const {video,slot,button}=activePlayer;
+  activePlayer=null;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  slot.replaceChildren(button);
+}
+function recording(url,caption){
+  const slot=node('div'),button=node('button','▶ Play recording','play');
+  button.setAttribute('aria-label','Play '+caption);
+  slot.append(button);
+  button.onclick=()=>{
+    stopPlayback();
+    const video=node('video'),status=node('p','Preparing recording…','sub');
+    status.setAttribute('role','status');
+    video.controls=true;video.playsInline=true;
+    activePlayer={video,slot,button};
+    const failed=()=>{
+      if(activePlayer?.video!==video)return;
+      stopPlayback();
+      button.textContent='Retry playback';
+      slot.append(node('p','Could not load this recording.','sub'));
+    };
+    video.onerror=failed;
+    video.onplaying=()=>{status.textContent='';};
+    video.onwaiting=()=>{status.textContent=video.currentTime?'Buffering…':'Preparing recording…';};
+    slot.replaceChildren(video,status);
+    video.src=url;
+    video.play().catch(error=>{
+      if(error.name==='NotAllowedError')status.textContent='Tap the video to play.';
+      else if(error.name!=='AbortError')failed();
+    });
+  };
+  return slot;
+}
 function addMedia(holder,url,isVideo,caption){
-  const figure=node('figure'),media=node(isVideo?'video':'img');
-  if(isVideo){
-    media.controls=true;media.playsInline=true;media.preload=url.startsWith('/api/activity-video/')?'none':'metadata';
-  }else{
+  const figure=node('figure'),media=isVideo?recording(url,caption):node('img');
+  if(!isVideo){
     media.alt=caption;media.loading='lazy';
+    media.addEventListener('error',()=>media.replaceWith(node('p','Media unavailable or expired.','sub')),{once:true});
+    media.src=url;
   }
-  media.addEventListener('error',()=>media.replaceWith(node('p','Media unavailable or expired.','sub')),{once:true});
-  media.src=url;
   const link=node('a',caption+' ↗');
   link.href=url;link.target='_blank';link.rel='noopener noreferrer';
   const label=node('figcaption');label.append(link);figure.append(media,label);holder.append(figure);
@@ -229,13 +266,17 @@ function card(a){
   details.append(summary,content);
   details.addEventListener('toggle',()=>{
     if(details.open&&!content.childElementCount)addEvents(content,a);
-    if(!details.open)content.replaceChildren();
+    if(!details.open){
+      if(activePlayer&&content.contains(activePlayer.slot))stopPlayback();
+      content.replaceChildren();
+    }
   });
   wrap.append(node('time',time(a.firstObservedAt)),node('div',undefined,'track'),details);
   return wrap;
 }
 let data=null,hour=null,limit=40,request;
 function render(){
+  stopPlayback();
   if(!data)return;
   const filter=$('filter').value;
   const list=data.activities.filter(a=>(!$('camera').value||a.camera===$('camera').value)&&
@@ -272,6 +313,7 @@ function render(){
   $('more').hidden=selected.length<=limit;
 }
 async function load(day){
+  stopPlayback();
   if(!day||day>localDay()||day<'2000-01-01')day=localDay();
   if(request)request.abort();const controller=request=new AbortController();
   data=null;hour=null;limit=40;

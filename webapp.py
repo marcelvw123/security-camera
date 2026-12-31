@@ -13,6 +13,8 @@ import logging
 import mimetypes
 import os
 import signal
+import select
+import socket
 import subprocess
 import shutil
 import sys
@@ -763,7 +765,16 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/activity-video/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})[.]mp4", parsed.path)
             if not match:
                 return self.send_error(HTTPStatus.NOT_FOUND)
-            stream = open_activity_video(match[1])
+            def disconnected():
+                try:
+                    ready, _, _ = select.select([self.connection], [], [], 0)
+                    return bool(ready) and not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                except BlockingIOError:
+                    return False
+                except OSError:
+                    return True
+
+            stream = open_activity_video(match[1], disconnected=disconnected)
             if stream is None:
                 return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
             with stream:

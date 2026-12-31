@@ -45,13 +45,16 @@ _video_cache = {}
 _MAX_VIDEO_BYTES = 80 * 1024 * 1024
 
 
-def open_activity_video(media_id):
+def open_activity_video(media_id, *, disconnected=lambda: False):
     media_id = str(UUID(media_id))
     grant = archive_request(f'/archive/{media_id}/read', timeout=12)
     url = (grant or {}).get('read_url')
     if not url or not url.startswith('https://'):
         return None
     with _video_lock:
+        # A new selection can close this request while another clip converts.
+        if disconnected():
+            return None
         if media_id in _video_cache:
             return (Path(_video_cache[media_id].name) / 'play.mp4').open('rb')
         ffmpeg = ffmpeg_executable()
@@ -68,11 +71,13 @@ def open_activity_video(media_id):
                 if response.headers.get_content_type() not in ('video/mp4', 'application/octet-stream'):
                     return None
                 while chunk := response.read(256 * 1024):
-                    if dest.tell() + len(chunk) > _MAX_VIDEO_BYTES or time.monotonic() > deadline:
+                    if disconnected() or dest.tell() + len(chunk) > _MAX_VIDEO_BYTES or time.monotonic() > deadline:
                         return None
                     dest.write(chunk)
                 if dest.tell() != int(response.headers.get('Content-Length', dest.tell())):
                     return None
+            if disconnected():
+                return None
             subprocess.run([
                 ffmpeg, '-nostdin', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
                 '-threads', '1', '-f', 'mov', '-i', str(source), '-map', '0:v:0', '-an',

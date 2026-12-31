@@ -62,7 +62,7 @@ class ActivityPageTests(unittest.TestCase):
         self.get(path + '/other').send_error.assert_called_once_with(404)
         video.assert_not_called()
         self.get(path).send_stream.assert_called_once_with(video.return_value, 'video/mp4')
-        video.assert_called_once_with(uid)
+        self.assertEqual(video.call_args.args, (uid,))
         video.return_value = None
         self.get(path).send_error.assert_called_once_with(503)
 
@@ -73,3 +73,12 @@ class ActivityPageTests(unittest.TestCase):
             webapp.SecurityCameraWebHandler.send_stream(handler, BytesIO(b'abcde'), 'video/mp4')
             handler.send_response.assert_called_once_with(206)
             handler.wfile.write.assert_called_once_with(body)
+
+    @patch('archive_client.urlopen')
+    @patch('archive_client.archive_request', return_value={'read_url': 'https://example.test/video'})
+    def test_skip_abandoned_conversion(self, grant, download):
+        import archive_client
+        result = archive_client.open_activity_video(
+            '12345678-1122-3344-5566-123456789012', disconnected=lambda: True)
+        self.assertIsNone(result)
+        download.assert_not_called()
