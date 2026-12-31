@@ -113,7 +113,8 @@ details,.notice{background:var(--panel);border:1px solid var(--line);border-radi
 summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:12px 16px;cursor:pointer;list-style:none}
 summary.withFrame{grid-template-columns:clamp(190px,32%,300px) minmax(0,1fr) auto}
 .still{width:100%;aspect-ratio:16/9;object-fit:contain;background:#040b12;border-radius:8px;display:block}
-.cameraName{font-size:16px;font-weight:600}
+.cameraName{font-size:14px;color:var(--muted)}
+.detected{display:block;font-size:17px;font-weight:650;line-height:1.35;margin:3px 0}
 .block .flag{display:block;font-size:13px}
 .detailHead{margin:4px 0 14px}
 summary::-webkit-details-marker{display:none}
@@ -160,7 +161,7 @@ main{padding-top:20px}
 summary,.content{padding-left:12px;padding-right:12px}
 summary.withFrame{grid-template-columns:minmax(0,1fr) auto;gap:8px}
 .still{grid-column:1/-1}
-.cameraName{font-size:14px}
+.detected{font-size:16px}
 }
 </style></head>
 <body>
@@ -324,6 +325,22 @@ function addEvents(content,a){
     tools.hidden=tools.childElementCount===1;
   };
 }
+function detectionTitle(activity){
+  const labels=new Set();
+  for(const event of activity.events){
+    if(event.type==='candidate'||event.type==='reviewed_false_alarm')continue;
+    for(const observation of event.observations){
+      for(const label of observation.labels)labels.add(label);
+    }
+  }
+  if(!labels.size){
+    if(activity.events.every(e=>e.type==='candidate'))return 'Unconfirmed detection';
+    if(activity.events.every(e=>e.type==='reviewed_false_alarm'))return 'Reviewed false alarm';
+    return 'No object label';
+  }
+  const ordered=[...labels].sort((a,b)=>a==='person'?-1:b==='person'?1:a.localeCompare(b));
+  return ordered.map(label=>label[0].toUpperCase()+label.slice(1)).join(' · ');
+}
 function previewFrame(media){
   // Use only a still belonging to this activity. Never start a video conversion here.
   const flagged=media.find(m=>m.source==='clip'&&m.flagged===true);
@@ -355,7 +372,7 @@ function card(a){
     summary.append(img);img.src=url;
   }
   const camera=a.camera.replace(/ (?:Main|Sub) Stream \(\d+, [^)]+\)$/i,'');
-  block.append(node('span',camera,'cameraName'));
+  block.append(node('span',camera,'cameraName'),node('span',detectionTitle(a),'detected'));
   if(camera!==a.camera)marks.prepend(node('span',a.camera));
   if(a.flaggedClips)block.append(node('span','Flagged','flag'));
   summary.append(block);
