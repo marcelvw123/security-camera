@@ -32,9 +32,11 @@ from camera_discovery import DiscoveredStream
 import web_discovery
 from camera_registry import CameraRegistry
 from tv_view import TV_HTML, TVOverlay
+from activity_view import ACTIVITY_HTML, timeline_date
 from detector_geometry import ASPECT_RATIOS, camera_key
 from main_stream_frames import MainStreamFrames, paired_main_stream
 from archive_client import archive_request, list_archive
+from cloud_upload import CloudUploadConfig
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
 from network_guess import likely_dvr_ip
 from motion_difference import FrameDifferenceMotion
@@ -752,6 +754,21 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             return self.send_html(INDEX_HTML)
+        if parsed.path == "/activities":
+            return self.send_html(ACTIVITY_HTML)
+        if parsed.path == "/api/activities":
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            day = timeline_date(parsed.query)
+            if not day:
+                return self.send_json({"error": "Invalid activity date"}, HTTPStatus.BAD_REQUEST)
+            config = CloudUploadConfig.from_environment()
+            if not config:
+                return self.send_json({"error": "Device not linked"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            result = archive_request(f"/activities?date={day}", config=config, timeout=25)
+            if not isinstance(result, dict) or result.get("day") != day or not isinstance(result.get("activities"), list):
+                return self.send_json({"error": "Timeline unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return self.send_assessment_content(json.dumps(result).encode("utf-8"), "application/json")
         if parsed.path == "/tv":
             return self.send_html(TV_HTML)
         if parsed.path == "/api/tv":
@@ -1902,6 +1919,7 @@ INDEX_HTML = r"""<!doctype html>
     <h1>Motion Detection Console</h1>
     <div id="connectionStatus">Idle</div>
     <div id="healthStatus" role="status"></div>
+    <a href="/activities" target="_blank" rel="noopener">Activity timeline</a>
     <a href="/tv" target="_blank" rel="noopener">TV mode</a>
     <a href="/api/diagnostics/export">Download diagnostics</a>
     <button id="connectionOpen" class="secondary" type="button">Connection settings</button>

@@ -839,7 +839,7 @@ def run_detection(
                 writer = AsyncPreRollWriter(raw_writer, preroll, loop_now, fps, lead_seconds=MOTION_PREROLL_SECONDS)
                 clip_path = writer.path
                 active_clip_path = clip_path
-                start_metadata(clip_path, replay_capture_at or frame_time)
+                start_metadata(clip_path, replay_capture_at or frame_time, camera=window_title)
                 clip_detection_start = loop_now
                 clip_start_time = time.monotonic()
                 last_motion_record_start = clip_start_time
@@ -893,7 +893,7 @@ def run_detection(
                             elif not main_available:
                                 # Preserve live detection while the main stream starts or reconnects.
                                 object_recorder.detector.submit(
-                                    object_recorder.camera, frame, loop_now, motion_boxes, **instant_options)
+                                    object_recorder.camera, frame, loop_now, motion_boxes, captured_at=frame_time, **instant_options)
                         instant_options["submit_instant"] = False
                     if overlay_callback is not None:
                         instant_options["overlay_callback"] = overlay_callback

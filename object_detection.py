@@ -484,7 +484,7 @@ class ObjectClipRecorder:
                     self.writer = AsyncPreRollWriter(raw, self.preroll, now, self.fps,
                                                      lead_seconds=lead, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
-                    start_metadata(self.writer.path, sample_time)
+                    start_metadata(self.writer.path, sample_time, camera=self.alert_camera)
                     if exact_trigger is not None:
                         from object_alerts import alerts_enabled
                         if alerts_enabled():
@@ -561,7 +561,8 @@ class ObjectClipRecorder:
                 if captured_at:
                     # Publish the JPEG only after its capture time is available to the scanner.
                     from motion_clip_metadata import start_metadata
-                    start_metadata(path, captured_at, recording=False)
+                    start_metadata(path, captured_at, recording=False, camera=self.alert_camera,
+                                   labels=[d['label'] for d in detections if d.get('label')])
                 os.replace(temporary, path)
             finally:
                 if temporary and os.path.exists(temporary):

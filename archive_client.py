@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 from cloud_upload import CloudUploadConfig
 
 
-def archive_request(path, payload=None, config=None, *, jpeg=False):
+def archive_request(path, payload=None, config=None, *, jpeg=False, timeout=5):
     config = config or CloudUploadConfig.from_environment()
     if config is None:
         return None
@@ -15,7 +15,7 @@ def archive_request(path, payload=None, config=None, *, jpeg=False):
         headers={'Authorization': f'Bearer {config.device_token}', 'X-Device-ID': config.device_id,
                  'Content-Type': 'application/json'}, method='GET' if payload is None else 'POST')
     try:
-        with urlopen(request, timeout=5) as response:
+        with urlopen(request, timeout=timeout) as response:
             if jpeg:
                 if response.headers.get_content_type() != "image/jpeg":
                     return None

@@ -65,7 +65,7 @@ class ObjectClipTests(unittest.TestCase):
         captured = np.zeros((100, 100, 3), np.uint8)
         current = np.full_like(captured, 255)
         detector.take.return_value = (1, 100, [detection('car', 20, y=30, w=40, h=40)],
-                                      captured, {'full_frame_ran': True})
+                                      captured, {'full_frame_ran': True, 'captured_at': '2026-12-31T07:00:00+02:00'})
         with tempfile.TemporaryDirectory() as directory, patch('motion_preroll.AsyncPreRollWriter') as writer:
             writer.return_value.path = Path(directory) / 'clip.mp4'
             recorder = ObjectClipRecorder(detector, 'camera', directory, MagicMock(),
@@ -75,7 +75,11 @@ class ObjectClipTests(unittest.TestCase):
             self.assertEqual(checks[0][0], 1)
             writer.assert_called_once()
             metadata = load_metadata(writer.return_value.path)
-            self.assertEqual(metadata['objects'], ['car'])
+            frame_metadata = load_metadata(Path(directory) / 'detection_frames' / checks[0][2])
+            for record in (metadata, frame_metadata):
+                self.assertEqual(record['objects'], ['car'])
+                self.assertEqual(record['camera'], 'camera')
+                self.assertEqual(record['captured_at'], '2026-12-31T05:00:00+00:00')
             self.assertNotIn('evidence_unavailable', metadata)
             self.assertEqual(metadata['evidence'], [checks[0][2]])
             saved = cv2.imread(str(Path(directory) / 'detection_frames' / checks[0][2]))

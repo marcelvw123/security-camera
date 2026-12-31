@@ -1,0 +1,42 @@
+import json
+import unittest
+from unittest.mock import MagicMock, patch
+
+import webapp
+
+
+class ActivityPageTests(unittest.TestCase):
+    def get(self, path, site='same-origin'):
+        handler = MagicMock(path=path, headers={'Sec-Fetch-Site': site})
+        webapp.SecurityCameraWebHandler.do_GET(handler)
+        return handler
+
+    def test_separate_timeline_page(self):
+        self.assertIn('href="/activities"', webapp.INDEX_HTML)
+        page = self.get('/activities?date=2026-12-31').send_html.call_args.args[0]
+        self.assertIn('Africa/Johannesburg', page)
+        self.assertIn('/api/activities?date=', page)
+        self.assertNotIn('DEVICE_TOKEN', page)
+
+    @patch('webapp.archive_request')
+    def test_reject_invalid_or_cross_site(self, archive):
+        for query in ['', 'date=2026-02-30', 'date=2026-01-01&date=2026-02-01']:
+            handler = self.get('/api/activities?' + query)
+            self.assertEqual(handler.send_json.call_args.args[1], 400)
+        self.get('/api/activities?date=2026-12-31', 'cross-site').send_error.assert_called_once_with(403)
+        archive.assert_not_called()
+
+    @patch('webapp.CloudUploadConfig.from_environment')
+    @patch('webapp.archive_request')
+    def test_scope_and_outages(self, archive, config):
+        url = '/api/activities?date=2026-12-31&device=other'
+        config.return_value = None
+        self.assertEqual(self.get(url).send_json.call_args.args[1], 503)
+        archive.assert_not_called()
+        config.return_value = object()
+        archive.return_value = None
+        self.assertEqual(self.get(url).send_json.call_args.args[1], 503)
+        archive.assert_called_once_with('/activities?date=2026-12-31', config=config.return_value, timeout=25)
+        archive.return_value = {'day':'2026-12-31','activities':[],'counts':{'skipped':0}}
+        content = self.get(url).send_assessment_content.call_args.args[0]
+        self.assertEqual(json.loads(content), archive.return_value)

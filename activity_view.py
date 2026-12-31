@@ -1,0 +1,272 @@
+"""Read-only daily timeline served by the Pi console."""
+from datetime import date
+import re
+from urllib.parse import parse_qs
+
+
+def timeline_date(query):
+    dates = parse_qs(query, keep_blank_values=True).get("date", [])
+    if len(dates) != 1 or not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", dates[0]):
+        return None
+    try:
+        return date.fromisoformat(dates[0]).isoformat()
+    except ValueError:
+        return None
+
+
+ACTIVITY_HTML = r"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Activity timeline · Iris</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#09131f;--panel:#101f2e;--line:#263b4d;--muted:#9cb2c7;--mint:#67e5c4;--amber:#ffc777}
+body{margin:0;background:var(--bg);color:#ecf4ff;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main,nav{width:min(1060px,92%);margin:auto}
+header{border-bottom:1px solid var(--line)}
+nav,.row,.controls,.filters,summary,.event,.badges{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav{height:66px;gap:14px}
+nav strong{font-size:20px;letter-spacing:3px;margin-right:auto}
+a{color:var(--mint);text-underline-offset:4px}
+nav a{text-decoration:none;color:#d2dfee}
+a:hover{text-decoration:underline}
+main{padding:30px 0 60px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(25px,4vw,36px);letter-spacing:-1.2px;line-height:1.25}
+h2{font-size:19px}
+small,.sub{color:var(--muted);font-size:13px}
+.row{justify-content:space-between}
+button,select,input{border:1px solid #354c60;color:inherit;border-radius:9px;font:inherit;padding:8px 12px;background:var(--panel);min-height:42px;cursor:pointer;max-width:100%}
+button:hover,select:hover,input:hover{border-color:var(--mint)}
+:focus-visible{outline:3px solid var(--mint);outline-offset:3px}
+button:disabled{opacity:.45;cursor:default}
+.controls{gap:6px}
+.controls button{min-width:40px}
+#refresh{background:var(--mint);color:#06281f;border-color:transparent;font-weight:650}
+#overview{margin:23px 0 22px;background:linear-gradient(110deg,#11273a,#0f1f30);border:1px solid var(--line);border-radius:18px;padding:20px 24px}
+#counts{display:flex;flex-wrap:wrap;gap:12px 40px}
+#counts strong{font-size:26px;margin-right:8px;vertical-align:middle}
+#counts span{color:#b7cadd;font-size:14px}
+#counts strong{color:#fff}
+#counts .warning strong,.flag{color:var(--amber)}
+#bars{display:grid;grid-template-columns:repeat(24,1fr);gap:4px;margin:18px 0 4px;align-items:end}
+#bars button{border:0;padding:0;border-radius:5px;position:relative;height:82px;min-width:0;background:#20394c}
+#bars button:disabled{opacity:.45}
+#bars i{display:block;position:absolute;bottom:0;left:0;right:0;background:var(--mint);border-radius:4px}
+#bars button:hover:enabled i,#bars button[aria-pressed=true] i{background:white}
+#bars button[aria-pressed=true]{outline:2px solid var(--mint);outline-offset:1px}
+#axis{display:grid;grid-template-columns:repeat(8,1fr);color:var(--muted);font-size:12px}
+#range{margin-top:13px}
+.filters select{max-width:270px}
+#status{margin:16px 0;color:var(--muted)}
+#feed{position:relative;display:grid;gap:12px}
+.entry{display:grid;grid-template-columns:82px 32px minmax(0,1fr);align-items:start}
+time{font-weight:600;letter-spacing:.25px}
+.entry>time{padding-top:17px}
+.track{position:relative;height:100%}
+.track:before{content:"";position:absolute;left:7px;top:-12px;bottom:0;width:2px;background:var(--line)}
+.entry:first-child .track:before{top:26px}
+.entry:last-child .track:before{height:40px;bottom:auto}
+.entry:only-child .track:before{display:none}
+.track:after{content:"";position:absolute;left:3px;top:22px;width:10px;height:10px;background:var(--mint);box-shadow:0 0 0 5px #173735;border-radius:50%}
+.alert .track:after{background:var(--amber);box-shadow:0 0 0 5px #3f3224}
+details,.notice{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow-wrap:anywhere}
+summary{padding:15px 18px;cursor:pointer;list-style:none;flex-wrap:nowrap}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"⌄";color:var(--muted);font-size:20px;align-self:center}
+details[open]>summary:after{transform:rotate(180deg)}
+summary:hover{background:#ffffff05;border-radius:14px}
+.title{font-weight:650;font-size:16px}
+.block{flex:1;min-width:0}
+.badges{margin-top:4px;gap:5px 14px;font-size:13px;color:var(--muted)}
+.pill{border-radius:6px;background:#1a3741;color:#92efdf;padding:3px 9px;font-size:12px}
+.content{padding:0 18px 12px}
+.event{padding:12px 0;border-top:1px solid var(--line);font-size:14px;gap:6px 14px}
+.event time{color:var(--mint)}
+.evidence{width:100%;display:flex;flex-wrap:wrap;gap:8px 14px;font-size:13px}
+.notice{padding:34px;text-align:center;color:#bbcad9}
+#more{display:block;margin:20px auto}
+[hidden]{display:none!important}
+@media(max-width:700px){
+main{padding-top:20px}
+.controls,.filters{width:100%;margin-top:5px}
+.controls{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto}
+#refresh{grid-column:1/-1}
+.filters select{flex:1;min-width:0;font-size:13px;padding:8px 4px}
+#camera{flex-basis:100%;max-width:100%}
+#counts{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+#counts strong{font-size:21px}
+#overview{padding:15px}
+#bars{gap:2px}
+.entry{grid-template-columns:18px minmax(0,1fr)}
+.entry>time{grid-column:2;padding:2px 0 7px;font-size:13px}
+.track{grid-column:1;grid-row:1/3}
+.track:after{top:7px;left:1px;width:8px;height:8px}
+.track:before{left:4px}
+.entry:first-child .track:before{top:10px}
+summary,.content{padding-left:12px;padding-right:12px}
+}
+</style></head>
+<body>
+<header><nav>
+<svg width="41" height="32" viewBox="0 0 52 36" aria-hidden="true"><path d="M3 18Q26-11 49 18Q26 47 3 18Z" fill="none" stroke="#67e5c4" stroke-width="4"/><circle cx="26" cy="18" r="8" fill="#67e5c4"/><path d="M8 23Q28 0 44 13" fill="none" stroke="#19acac" stroke-width="3"/></svg>
+<strong>IRIS</strong><a href="/">← Camera console</a>
+</nav></header>
+<main>
+<div class="row"><div><h1>Activity timeline</h1><p class="sub" id="subtitle">South Africa · SAST</p></div>
+<div class="controls">
+<button id="prev" aria-label="Previous day">‹</button><input type="date" min="2000-01-01" id="day" aria-label="Activity date">
+<button id="next" aria-label="Next day">›</button><button id="today">Today</button>
+<button id="refresh">Refresh</button>
+</div></div>
+<section id="overview" hidden aria-label="Daily overview">
+<div id="counts"></div>
+<div id="bars" aria-label="Activities by start hour"></div>
+<div id="axis"></div><div class="row" id="range"><small>Activity starts by hour · SAST</small><button hidden id="clearHour">Show all hours</button></div>
+</section>
+<div class="row"><h2 id="heading">Activities</h2>
+<div class="filters">
+<select id="camera" aria-label="Camera"><option value="">All cameras</option></select>
+<select id="filter" aria-label="Activity type"><option value="">All activity</option>
+<option value="person_detection">People</option><option value="vehicle_detection">Vehicles</option>
+<option value="motion">Motion</option><option value="flagged">Flagged clips</option>
+<option value="candidate">Diagnostics</option></select>
+<select id="order" aria-label="Time order"><option value="new">Newest first</option><option value="old">Oldest first</option></select>
+</div></div>
+<p id="status" role="status"></p>
+<div id="feed"></div><button id="more" hidden>Show more</button>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+function node(tag,text,cls){
+  const el=document.createElement(tag);
+  if(text!==undefined)el.textContent=text;
+  if(cls)el.className=cls;
+  return el;
+}
+const zone='Africa/Johannesburg';
+const clock=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const time=value=>clock.format(new Date(value));
+const localDay=()=>new Date(Date.now()+7200000).toISOString().slice(0,10);
+const names={person_detection:'Person detected',vehicle_detection:'Vehicle detected',motion:'Motion',
+  candidate:'Diagnostic candidate',image:'Detection image',object:'Object recording',
+  other_detection:'Object detected',reviewed_false_alarm:'Reviewed false alarm'};
+const plural=(n,word)=>n+' '+word+(n===1?'':'s');
+const hourOf=a=>Number(time(a.firstObservedAt).slice(0,2));
+const eventsOf=a=>a.events.flatMap(e=>e.observations);
+function interval(v){
+  const start=time(v.firstObservedAt),end=time(v.lastObservedAt);
+  return start===end?start:start+' – '+end;
+}
+function addEvents(content,a){
+  for(const e of a.events){
+    const row=node('div',undefined,'event');
+    row.append(node('time',interval(e)),node('b',names[e.type]||'Observation'),node('small',plural(e.observations.length,'observation')));
+    const links=node('div',undefined,'evidence');
+    for(const o of e.observations)for(const item of o.evidence){
+      const archived=item.source==='archive' && /^[0-9a-f-]{36}$/i.test(item.id);
+      const frame=item.source==='clip' && /^clip_[0-9a-f-]{36}$/i.test(item.id) && item.flagged!==null;
+      const label=archived?(item.kind==='image'?'Image':'Recording'):frame?'Assessment frame':item.source==='clip'?'Alert clip':'Candidate';
+      const link=node(archived||frame?'a':'span',time(o.at)+' · '+label+(item.flagged===true?' · Flagged':''),item.flagged?'flag':'sub');
+      if(archived||frame){
+        link.href=archived?'/archive-media/'+item.id:'/api/clip-assessments/'+item.id+'/frames/1';
+        link.target='_blank';link.rel='noopener noreferrer';
+      }
+      links.append(link);
+    }
+    row.append(links);content.append(row);
+  }
+}
+function card(a){
+  const wrap=node('article',undefined,'entry'+(a.flaggedClips?' alert':''));
+  const details=node('details'),summary=node('summary'),block=node('div',undefined,'block');
+  const types=[...new Set(a.events.map(e=>names[e.type]||'Observation'))];
+  const title=types.slice(0,2).join(' · ')+(types.length>2?' +'+(types.length-2):'');
+  const marks=node('div',undefined,'badges');
+  marks.append(node('span',a.camera,'pill'),node('span',plural(a.events.length,'event')),
+    node('span',plural(eventsOf(a).length,'observation')));
+  if(a.flaggedClips)marks.append(node('span',plural(a.flaggedClips,'flagged clip'),'flag'));
+  block.append(node('div',title,'title'),marks);
+  if(time(a.firstObservedAt)!==time(a.lastObservedAt))block.append(node('small',interval(a)));
+  summary.append(block);
+  const content=node('div',undefined,'content');
+  details.append(summary,content);
+  details.addEventListener('toggle',()=>{if(details.open&&!content.childElementCount)addEvents(content,a);});
+  wrap.append(node('time',time(a.firstObservedAt)),node('div',undefined,'track'),details);
+  return wrap;
+}
+let data=null,hour=null,limit=40,request;
+function render(){
+  if(!data)return;
+  const filter=$('filter').value;
+  const list=data.activities.filter(a=>(!$('camera').value||a.camera===$('camera').value)&&
+    (!filter||(filter==='flagged'?a.flaggedClips:a.events.some(e=>e.type===filter))));
+  const hours=Array(24).fill(0);
+  let events=0,observations=0,flags=0;
+  for(const a of list){hours[hourOf(a)]++;events+=a.events.length;observations+=eventsOf(a).length;flags+=a.flaggedClips;}
+  $('overview').hidden=!data.activities.length;
+  $('counts').replaceChildren();
+  for(const [amount,label] of [[list.length,'Activities'],[events,'Events'],[observations,'Observations'],[flags,'Flagged clips']]){
+    const el=node('span');el.append(node('strong',amount),label);
+    if(label==='Flagged clips'&&amount)el.className='warning';
+    $('counts').append(el);
+  }
+  $('bars').replaceChildren();
+  hours.forEach((count,i)=>{
+    const bar=node('button'), fill=node('i');
+    bar.title=String(i).padStart(2,'0')+':00 · '+count+' activities';
+    bar.setAttribute('aria-label',bar.title);bar.setAttribute('aria-pressed',String(hour===i));
+    bar.disabled=count===0;
+    fill.style.height=count?Math.max(7,count/Math.max(...hours)*100)+'%':'0';
+    bar.append(fill);bar.onclick=()=>{hour=hour===i?null:i;limit=40;render();};$('bars').append(bar);
+  });
+  $('clearHour').hidden=hour===null;
+  const selected=hour===null?list:list.filter(a=>hourOf(a)===hour);
+  if($('order').value==='new')selected.reverse();
+  $('heading').textContent=hour===null?'Activities':'Activities · '+String(hour).padStart(2,'0')+':00 – '+String(hour).padStart(2,'0')+':59';
+  const skipped=data.counts.skipped;
+  $('status').textContent='Showing '+Math.min(limit,selected.length)+' of '+selected.length+
+    (skipped?' · '+skipped+' dated records excluded for missing or invalid camera details.':'');
+  $('feed').replaceChildren(...selected.slice(0,limit).map(card));
+  if(!selected.length)$('feed').append(node('p',data.activities.length?'No matches. Try another camera or activity type.':
+    'No eligible activities for this day. Only uploaded records with a capture time and camera are included.','notice'));
+  $('more').hidden=selected.length<=limit;
+}
+async function load(day){
+  if(!day||day>localDay()||day<'2000-01-01')day=localDay();
+  request?.abort();const controller=request=new AbortController();
+  data=null;hour=null;limit=40;
+  $('day').max=localDay();$('day').value=day;$('next').disabled=day===localDay();$('prev').disabled=day==='2000-01-01';
+  $('subtitle').textContent=new Date(day+'T12:00Z').toLocaleDateString('en-ZA',{timeZone:zone,dateStyle:'full'})+' · SAST';
+  history.replaceState(null,'','?date='+day);
+  $('overview').hidden=$('more').hidden=true;$('heading').textContent='Activities';
+  $('feed').replaceChildren();$('status').textContent='Loading activity…';
+  try{
+    const response=await fetch('/api/activities?date='+day,{signal:controller.signal,cache:'no-store'});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error);
+    if(controller!==request)return;
+    const previous=$('camera').value;
+    $('camera').replaceChildren(new Option('All cameras',''));
+    for(const camera of [...new Set(result.activities.map(a=>a.camera))].sort())$('camera').add(new Option(camera,camera));
+    $('camera').value=previous;
+    if($('camera').selectedIndex===-1)$('camera').selectedIndex=0;
+    data=result;render();
+  }catch(e){
+    if(controller!==request)return;
+    data=null;$('status').textContent='Unable to load activity.';
+    $('feed').replaceChildren(node('p',e.message==='Device not linked'?'This recorder is not linked to Iris. Configure the device ID, API address and token to view activities.':'Check the device connection to Iris and select Refresh to retry.','notice'));
+  }
+}
+for(let i=0;i<24;i+=3)$('axis').append(node('span',String(i).padStart(2,'0')+':00'));
+for(const id of ['filter','camera','order'])$(id).onchange=()=>{hour=null;limit=40;render();};
+$('clearHour').onclick=()=>{hour=null;render();};
+$('more').onclick=()=>{limit+=40;render();};
+$('day').onchange=()=>load($('day').value);
+$('today').onclick=()=>load(localDay());
+$('refresh').onclick=()=>load($('day').value);
+for(const [id,delta] of [['next',1],['prev',-1]])$(id).onclick=()=>load(new Date(Date.parse($('day').value)+delta*86400000).toISOString().slice(0,10));
+$('day').value=new URLSearchParams(location.search).get('date')||localDay();
+load($('day').value);
+</script></body></html>"""

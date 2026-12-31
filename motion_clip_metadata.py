@@ -50,8 +50,12 @@ def capture_utc(data):
     return None
 
 
-def start_metadata(clip_path, captured_at=None, *, recording=True):
+def start_metadata(clip_path, captured_at=None, *, recording=True, camera=None, labels=()):
     data = {'version': 1, 'recording': recording, 'samples': 0, 'objects': []}
+    if camera:
+        data['camera'] = camera
+    if labels:
+        data['objects'] = sorted(set(labels))
     stamp = capture_utc({'captured_at': captured_at})
     if stamp:
         data['captured_at'] = stamp
