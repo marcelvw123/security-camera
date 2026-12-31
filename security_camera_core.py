@@ -569,7 +569,8 @@ def run_detection(
         object_recorder = ObjectClipRecorder(object_detector, object_source_id or window_title, object_output_dir,
             clip_writer, object_status_callback or (lambda _recording: None), preroll,
             MOTION_MIN_FREE_MB * 1024 * 1024, alert_camera=window_title, send_alerts=not bool(replay),
-            lead_seconds=MOTION_PREROLL_SECONDS)
+            lead_seconds=MOTION_PREROLL_SECONDS,
+            vehicle_database=None if replay else object_output_dir.parent / "vehicle_memory.sqlite3")
     shadow = MotionShadowComparison(window_title) if MOTION_SHADOW_ENABLED else None
     storage_warning_at = 0.0
     next_recording_space_check = 0.0
@@ -874,7 +875,7 @@ def run_detection(
                     if exclusions and not replay:
                         instant_options["excluded_areas"] = exclusions
                     object_main_stream = object_main_stream_provider() if object_main_stream_provider else None
-                    if motion_detected and direct.view:
+                    if direct.view:
                         instant_options['detector_view'] = direct.view
                     if object_main_stream is not None:
                         if motion_detected:

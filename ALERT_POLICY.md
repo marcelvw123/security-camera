@@ -10,9 +10,13 @@ Run `python -m scripts.replay_alerts --output /tmp/camera-replay-results.json` o
 
 Label a still image or play a clip and choose **Label this frame**. Save the objects in the frame or mark it as reviewed with no target objects. The runner compares labels with the detector's boxes at 0.5 intersection over union. It reports matched, missed, and extra objects. Unreviewed cases are skipped.
 
-Camera motion triggers a full-frame scan. People can start a recording anywhere the detector runs. A vehicle needs two samples within four seconds, each with motion covering at least 5% of its box. Its centre must move at least 1.5% in normalized frame coordinates, three pixels and 10% of the shorter box dimension. Each confirmed move resets the reference position. Single sightings and slow or distant vehicles may be missed.
+## Local vehicle memory
 
-Unconfirmed vehicles remain visible in raw analysis and the TV overlay. They cannot start object clips, save detection images, add vehicle labels to motion recordings or trigger alerts. Independent camera motion recording continues. A person near a parked vehicle still follows the normal person rules.
+Each live camera stores normalized vehicle positions and its last 100 changes in `~/SecurityCamera/vehicle_memory.sqlite3`. This database contains no images or plate numbers. A fresh scene, a change of recorder dimensions or exclusion zones, or a gap over 15 minutes establishes a silent baseline. Normal motion scans update the scene. After a minute without a successful scan, an idle detector can check the view again. The survey does not trigger person alerts or count as a person confirmation.
+
+The recorder suppresses repeated observations immediately and marks a position stationary after five minutes. A new position can qualify for recording on its first observation. A matched vehicle that moves beyond the position tolerance releases its previous spot immediately. Three clear misses spanning at least 12 seconds retire a missing position. A person overlapping it interrupts that count. A position with no sighting for 15 minutes expires even if obscured. A departure is a local observation of absence, without a fabricated clip or a WhatsApp alert.
+
+Matching uses positions, not vehicle identity. An unseen swap in the same place may go undetected. Large jumps may appear as a new arrival followed by a departure. Replays use separate short-term motion tracking and never update the live scene. Independent motion recording, raw analysis and person priority rules continue.
 
 WhatsApp person alerts follow the existing clip upload workflow. Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
 

@@ -1,0 +1,152 @@
+"""Per-camera occupancy of vehicle positions. No image or registration data."""
+from contextlib import closing
+import hashlib
+import json
+import logging
+import math
+from pathlib import Path
+import sqlite3
+
+from moving_object_gate import VEHICLES
+
+STATIONARY_SECONDS = 300
+STALE_SECONDS = 900
+CLEAR_SECONDS = 12
+SURVEY_SECONDS = 60
+
+
+def _box(item, width, height):
+    try:
+        l, t, r, b = map(float, item['box'])
+        if 0 <= l < r <= width and 0 <= t < b <= height:
+            return [l / width, t / height, r / width, b / height]
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _overlap(a, b):
+    area = lambda x: (x[2]-x[0]) * (x[3]-x[1])
+    intersection = max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
+    return intersection / (area(a)+area(b)-intersection)
+
+
+def _same_position(a, b):
+    # Fixed anchors prevent gradual movement being absorbed as detector jitter.
+    for k in (0, 1):
+        delta = abs(a[k]+a[k+2]-b[k]-b[k+2])/2
+        if delta > max(.008, .16 * (a[k+2]-a[k])):
+            return False
+    return True
+
+
+class VehicleMemory:
+    def __init__(self, database, camera):
+        self.database = Path(database)
+        self.key = hashlib.sha256(str(camera).encode()).hexdigest()
+        self.positions = []
+        self.last = None
+        self.view = None
+        self.saved = 0
+        self.history = []
+        try:
+            self.database.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.database, timeout=.25)) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS vehicle_scenes(camera TEXT PRIMARY KEY, state TEXT NOT NULL)')
+                row = db.execute('SELECT state FROM vehicle_scenes WHERE camera=?', (self.key,)).fetchone()
+                if row:
+                    state = json.loads(row[0])
+                    self.positions, self.last, self.view, self.history = (
+                        state['positions'], state['last'], state['view'], state['history'])
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            logging.warning('Could not restore vehicle positions. Establishing a new baseline.')
+
+    def _save(self):
+        state = dict(positions=self.positions, last=self.last, view=self.view, history=self.history)
+        try:
+            with closing(sqlite3.connect(self.database, timeout=.1)) as db, db:
+                db.execute('INSERT OR REPLACE INTO vehicle_scenes VALUES (?,?)',
+                           (self.key, json.dumps(state, allow_nan=False)))
+            self.saved = self.last
+        except (sqlite3.Error, OSError, ValueError):
+            logging.warning('Vehicle memory checkpoint failed. Tracking continues in memory.')
+
+    def observe(self, detections, width, height, now, view):
+        """Return detection indices with new or relocated vehicles on valid scans."""
+        if not math.isfinite(now) or width <= 0 or height <= 0:
+            return {}
+        if self.last is not None and now <= self.last:
+            return {}
+        baseline = self.last is None or now-self.last > STALE_SECONDS or view != self.view
+        current, people = {}, []
+        for i, item in enumerate(detections):
+            box = _box(item, width, height)
+            if box is None:
+                # An invalid scan is not evidence that the scene cleared.
+                return {}
+            if item['label'] in VEHICLES:
+                current[i] = box
+            elif item['label'] == 'person':
+                people.append(box)
+
+        if baseline:
+            self.positions.clear()
+        self.last, self.view = now, view
+        # Match unchanged positions first, independently of label/ordering changes.
+        pairs = sorted(((_overlap(p['box'], box), i, j) for i, box in current.items()
+                        for j, p in enumerate(self.positions)), reverse=True)
+        used, matched, changes = set(), set(), {}
+        dirty = baseline
+        def transition(kind, p):
+            self.history.append(dict(at=now, kind=kind, label=p['label'], box=p['box']))
+            self.history = self.history[-100:]
+
+        for score, i, j in pairs:
+            if i in used or j in matched or score < .12:
+                continue
+            p, box = self.positions[j], current[i]
+            if not _same_position(p['box'], box):
+                # Moving away invalidates the old position in this same scan.
+                changes[i] = 'moved'
+                transition('moved', p)
+                p.update(box=box, since=now, stationary=False)
+                dirty = True
+            elif not p['stationary'] and now-p['since'] >= STATIONARY_SECONDS:
+                p['stationary'] = True
+                dirty = True
+            dirty |= bool(p['misses'])
+            p.update(last=now, misses=0, missing_since=None)
+            used.add(i)
+            matched.add(j)
+
+        retained = []
+        for j, p in enumerate(self.positions):
+            if j not in matched:
+                if any(_overlap(p['box'], box) > 0 for box in people):
+                    p.update(misses=0, missing_since=None)
+                else:
+                    if not p['misses']:
+                        p['missing_since'] = now
+                    p['misses'] += 1
+                    if p['misses'] >= 3 and now-p['missing_since'] >= CLEAR_SECONDS:
+                        transition('departed', p)
+                        dirty = True
+                        continue
+                if now-p['last'] > STALE_SECONDS:
+                    dirty = True
+                    continue
+            retained.append(p)
+        for i, box in current.items():
+            if i in used:
+                continue
+            p = dict(box=box, label=detections[i]['label'], first=now, since=now, last=now,
+                     stationary=False, misses=0, missing_since=None)
+            retained.append(p)
+            if not baseline:
+                changes[i] = 'arrived'
+                transition('arrived', p)
+            dirty = True
+        self.positions = retained
+        if dirty or now-self.saved >= SURVEY_SECONDS:
+            self._save()
+        return changes

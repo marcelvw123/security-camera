@@ -15,6 +15,7 @@ from motion_view import MotionView
 from gate_view import GateView
 from motion_preroll import ClipFinalizer
 from moving_object_gate import MovingObjectGate
+from vehicle_memory import VehicleMemory, SURVEY_SECONDS
 
 
 def live_model_path(root):
@@ -59,18 +60,28 @@ class SharedObjectDetector:
         return self._enqueue(camera, frame, timestamp, motion_boxes,
                              captured_at or datetime.now(timezone.utc).isoformat(), 'motion', instant_areas, excluded_areas, detector_view, source_frame)
 
+    def submit_survey(self, camera, frame, timestamp, captured_at, excluded_areas, detector_view):
+        with self.condition:
+            if self.pending or self.processing_camera is not None or camera in self.results:
+                return False
+            return self._enqueue(camera, frame, timestamp, None, captured_at, 'survey',
+                                 None, excluded_areas, detector_view)
+
     def submit_scene(self, camera, frame, timestamp, captured_at, *, instant_areas=None):
         """Test-only full-frame inference through the same shared model worker."""
         return self._enqueue(camera, frame, timestamp, None, captured_at, 'scene', instant_areas)
 
     def _enqueue(self, camera, frame, timestamp, motion_boxes, captured_at, mode, instant_areas, excluded_areas=(), detector_view=None, source_frame=None):
         with self.condition:
+            if mode == 'motion' and camera in self.pending and self.pending[camera][5] == 'survey':
+                self.pending.pop(camera)
             if self.status == 'error' or timestamp - self.last_submitted.get(camera, -float('inf')) < self.interval:
                 return False
             if camera in self.pending or len(self.pending) >= self.QUEUE_CAPACITY:
                 self.dropped += 1
                 return False
-            self.last_submitted[camera] = timestamp
+            if mode != 'survey':
+                self.last_submitted[camera] = timestamp
             self.pending[camera] = (frame.copy(), timestamp, self.generations.get(camera, 0),
                                     list(motion_boxes or []), captured_at, mode, instant_areas,
                                     uuid.uuid4().hex, time.monotonic(), tuple(excluded_areas), source_frame if self.archive_frames else None, detector_view)
@@ -195,7 +206,7 @@ class SharedObjectDetector:
                     logging.exception('Motion-gated detection failed for %s', camera)
                     detections, crop_result = [], {'motion_regions': regions,
                                                   'error': 'motion-gated inference failed'}
-                if archive is not None:
+                if archive is not None and mode != 'survey':
                     record = {
                         'captured_at': captured_at,
                         'source_id': camera,
@@ -279,6 +290,10 @@ def priority_areas_for_sample(configured_areas, captured_at):
 
 
 def process_detector_sample(model, frame, mode, regions, captured_at, instant_areas, excluded_areas=()):
+    if mode == 'survey':
+        detections, details = process_motion_frame(model, frame, [], excluded_areas)
+        details.update(survey=True, captured_at=captured_at)
+        return detections, details
     if mode == 'scene':
         detections, crop_result = process_scene_frame(model, frame, captured_at)
     elif regions:
@@ -399,7 +414,7 @@ class PriorityAreaGate:
 class ObjectClipRecorder:
     """Create one separate short clip for a confirmed event using capture frames."""
     def __init__(self, detector, camera, output_dir, writer_factory, status_callback, preroll,
-                 min_free_bytes, fps=10, seconds=20, alert_camera=None, send_alerts=True, lead_seconds=3):
+                 min_free_bytes, fps=10, seconds=20, alert_camera=None, send_alerts=True, lead_seconds=3, vehicle_database=None):
         self.detector, self.camera = detector, camera
         self.alert_camera = alert_camera or camera
         self.send_alerts = send_alerts
@@ -412,6 +427,8 @@ class ObjectClipRecorder:
         self.last_motion_event = {}
         self.priority_area_gate = PriorityAreaGate()
         self.vehicle_gate = MovingObjectGate()
+        self.memory = VehicleMemory(vehicle_database, camera) if vehicle_database else None
+        self.next_survey = 0
         self.writer = None
         self.end_time = self.next_frame = 0
         self.next_disk_check = 0
@@ -430,6 +447,10 @@ class ObjectClipRecorder:
             self.detector.submit(self.camera, frame, now, motion_boxes, captured_at=captured_at,
                                  instant_areas=instant_areas if submit_instant else None, **exclusion_options)
         result = self.detector.take(self.camera)
+        if self.memory and not motion_boxes and result is None and now >= self.next_survey:
+            queued = self.detector.submit_survey(self.camera, frame, now, captured_at,
+                                                  excluded_areas, detector_view)
+            self.next_survey = now + (SURVEY_SECONDS if queued else 2)
         found = []
         checked = []
         if result is not None and result[0] <= now:
@@ -438,23 +459,39 @@ class ObjectClipRecorder:
             crop_result = result[4] if len(result) > 4 else None
             decisions = []
             details = crop_result or {}
-            events = self.priority_area_gate.update(areas, timestamp, details)
+            survey = details.get('survey', False)
+            events = [] if survey else self.priority_area_gate.update(areas, timestamp, details)
             boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
             # Raw detections and the TV overlay stay intact. Match in the original
             # inference geometry, before the display rescale used for evidence.
             raw = details.get('full_frame_detections', boxes)
-            if any(item['label'] in VEHICLES for item in raw):
+            if self.memory and details.get('full_frame_ran') and not details.get('error'):
+                # A successful empty scan is useful. A failed scan never counts as a miss.
+                self.next_survey = now + SURVEY_SECONDS
+                width, height = details['motion_frame_size']
+                stamp = datetime.fromisoformat(details['captured_at'].replace('Z', '+00:00'))
+                # Use the recorder view as the key even when inference alternates
+                # between a high-resolution main frame and its paired substream.
+                size = (detector_view or {}).get('display_size', frame.shape[1::-1])
+                view = [list(size), [list(area) for area in excluded_areas]]
+                changes = self.memory.observe(raw, width, height, stamp.timestamp(), view)
+                moving = set(changes)
+                for i, state in changes.items():
+                    decisions.append(f"{raw[i]['label']} {state}")
+            elif self.memory:
+                moving = set()
+            else:
+                # Replay cannot read or change the live camera's history.
                 width, height = details.get('motion_frame_size', (captured if captured is not None else frame).shape[1::-1])
                 tracks = self.vehicle_gate.observe(raw, details.get('motion_regions', ()),
                                                    timestamp, width, height)
                 moving = {t['index'] for t in tracks if t['label'] in VEHICLES and t['qualified']}
-                boxes = [box for i, box in enumerate(boxes) if box['label'] not in VEHICLES or i in moving]
-                for track in tracks:
-                    if track['label'] in VEHICLES and not track['qualified']:
-                        decisions.append(f"{track['label']} ignored: {track['reason']}")
+            if survey or any(item['label'] in VEHICLES for item in raw):
+                eligible = {i for i, item in enumerate(raw) if i in moving or
+                            (not survey and item['label'] not in VEHICLES)}
+                boxes = [box for i, box in enumerate(boxes) if i in eligible]
                 crop_result = {**details, 'moving_gate': [
-                    {**item, 'qualified': item['label'] not in VEHICLES or i in moving}
-                    for i, item in enumerate(raw)]}
+                    {**item, 'qualified': i in eligible} for i, item in enumerate(raw)]}
             labels = [box['label'] for box in boxes]
             full = boxes if details.get('full_frame_ran') else []
             for item in full:
@@ -479,7 +516,8 @@ class ObjectClipRecorder:
             for event in events:
                 logging.info('Alert event camera=%s source=full_frame object=%s reason=%s',
                              self.camera, event['label'], event['reason'])
-            checked.append((timestamp, labels, evidence, events, decisions, 'full', [], crop_result))
+            if not survey or labels:
+                checked.append((timestamp, labels, evidence, events, decisions, 'full', [], crop_result))
         has_alert = any(check[3] for check in checked)
         exact_trigger = None
         if has_alert and captured is not None and self.send_alerts:
