@@ -14,6 +14,43 @@ def timeline_date(query):
         return None
 
 
+def filter_timeline(result):
+    """Prune motion-only recordings from this response, preserving source grouping."""
+    activities = []
+    removed = 0
+    for activity in result["activities"]:
+        events = []
+        for event in activity["events"]:
+            observations = []
+            for obs in event["observations"]:
+                evidence = obs["evidence"]
+                if not obs["labels"]:
+                    obs["evidence"] = [item for item in evidence
+                                       if item["kind"] != "motion" or item.get("flagged")]
+                    removed += len(evidence) - len(obs["evidence"])
+                if obs["evidence"]:
+                    observations.append(obs)
+            if observations:
+                event.update(observations=observations, firstObservedAt=observations[0]["at"],
+                             lastObservedAt=observations[-1]["at"])
+                events.append(event)
+        if events:
+            activity.update(events=events, firstObservedAt=events[0]["firstObservedAt"],
+                            lastObservedAt=events[-1]["lastObservedAt"])
+            if activity.get("summary", "").startswith("Recorded signals: "):
+                activity["summary"] = "Recorded signals: " + ", ".join(sorted({e["type"] for e in events}))
+            activities.append(activity)
+    if removed:
+        activities.sort(key=lambda a: a["firstObservedAt"])
+        result["activities"] = activities
+        counts = result["counts"]
+        counts["sources"] -= removed
+        counts["activities"] = len(activities)
+        counts["events"] = sum(len(a["events"]) for a in activities)
+        counts["observations"] = sum(len(e["observations"]) for a in activities for e in a["events"])
+    return result
+
+
 ACTIVITY_HTML = r"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -138,7 +175,7 @@ summary,.content{padding-left:12px;padding-right:12px}
 <select id="camera" aria-label="Camera"><option value="">All cameras</option></select>
 <select id="filter" aria-label="Activity type"><option value="">All activity</option>
 <option value="person_detection">People</option><option value="vehicle_detection">Vehicles</option>
-<option value="motion">Motion</option><option value="flagged">Flagged clips</option>
+<option value="flagged">Flagged clips</option>
 <option value="candidate">Diagnostics</option></select>
 <select id="order" aria-label="Time order"><option value="new">Newest first</option><option value="old">Oldest first</option></select>
 </div></div>
@@ -158,7 +195,7 @@ const zone='Africa/Johannesburg';
 const clock=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 const time=value=>clock.format(new Date(value));
 const localDay=()=>new Date(Date.now()+7200000).toISOString().slice(0,10);
-const names={person_detection:'Person detected',vehicle_detection:'Vehicle detected',motion:'Motion',
+const names={person_detection:'Person detected',vehicle_detection:'Vehicle detected',
   candidate:'Diagnostic candidate',image:'Detection image',object:'Object recording',
   other_detection:'Object detected',reviewed_false_alarm:'Reviewed false alarm'};
 const plural=(n,word)=>n+' '+word+(n===1?'':'s');

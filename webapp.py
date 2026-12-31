@@ -34,7 +34,7 @@ from camera_discovery import DiscoveredStream
 import web_discovery
 from camera_registry import CameraRegistry
 from tv_view import TV_HTML, TVOverlay
-from activity_view import ACTIVITY_HTML, timeline_date
+from activity_view import ACTIVITY_HTML, timeline_date, filter_timeline
 from detector_geometry import ASPECT_RATIOS, camera_key
 from main_stream_frames import MainStreamFrames, paired_main_stream
 from archive_client import archive_request, list_archive, open_activity_video
@@ -806,7 +806,7 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             result = archive_request(f"/activities?date={day}", config=config, timeout=25)
             if not isinstance(result, dict) or result.get("day") != day or not isinstance(result.get("activities"), list):
                 return self.send_json({"error": "Timeline unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
-            return self.send_assessment_content(json.dumps(result).encode("utf-8"), "application/json")
+            return self.send_assessment_content(json.dumps(filter_timeline(result)).encode("utf-8"), "application/json")
         if parsed.path == "/tv":
             return self.send_html(TV_HTML)
         if parsed.path == "/api/tv":

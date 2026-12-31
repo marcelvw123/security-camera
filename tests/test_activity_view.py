@@ -82,3 +82,25 @@ class ActivityPageTests(unittest.TestCase):
             '12345678-1122-3344-5566-123456789012', disconnected=lambda: True)
         self.assertIsNone(result)
         download.assert_not_called()
+
+    @patch('webapp.CloudUploadConfig.from_environment')
+    @patch('webapp.archive_request')
+    def test_timeline_prunes_only_motion_without_detections(self, archive, config):
+        def event(at, kind, labels):
+            return {'type': 'person_detection' if labels else kind, 'observations': [
+                {'at': at, 'labels': labels, 'evidence': [{'kind': kind}]}]}
+
+        archive.return_value = {
+            'day': '2026-12-31', 'counts': {'sources': 5, 'skipped': 0},
+            'activities': [
+                {'events': [event('01', 'motion', [])]},
+                {'events': [event('02', 'motion', []), event('05', 'motion', ['person'])]},
+                {'events': [event('03', 'image', []), event('04', 'object', [])]}]}
+        handler = self.get('/api/activities?date=2026-12-31')
+        body = json.loads(handler.send_assessment_content.call_args.args[0])
+        self.assertEqual(body['counts'], {'sources': 3, 'observations': 3, 'events': 3,
+                                          'activities': 2, 'skipped': 0})
+        self.assertEqual([(a['firstObservedAt'], a['lastObservedAt']) for a in body['activities']],
+                         [('03', '04'), ('05', '05')])
+        self.assertEqual(body['activities'][1]['events'][0]['type'], 'person_detection')
+        self.assertNotIn('value="motion"', webapp.ACTIVITY_HTML)
