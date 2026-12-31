@@ -165,7 +165,7 @@ function interval(v){
 }
 function mediaURL(item){
   if(item.source==='archive' && /^[0-9a-f-]{36}$/i.test(item.id))
-    return '/archive-media/'+item.id;
+    return item.kind==='image'?'/archive-media/'+item.id:'/api/activity-video/'+item.id+'.mp4';
   if(item.source==='clip' && /^clip_[0-9a-f-]{36}$/i.test(item.id))
     return '/api/activity-clip/'+item.id;
   return null;
@@ -173,7 +173,7 @@ function mediaURL(item){
 function addMedia(holder,url,isVideo,caption){
   const figure=node('figure'),media=node(isVideo?'video':'img');
   if(isVideo){
-    media.controls=true;media.playsInline=true;media.preload='metadata';
+    media.controls=true;media.playsInline=true;media.preload=url.startsWith('/api/activity-video/')?'none':'metadata';
   }else{
     media.alt=caption;media.loading='lazy';
   }

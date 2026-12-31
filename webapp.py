@@ -35,7 +35,7 @@ from tv_view import TV_HTML, TVOverlay
 from activity_view import ACTIVITY_HTML, timeline_date
 from detector_geometry import ASPECT_RATIOS, camera_key
 from main_stream_frames import MainStreamFrames, paired_main_stream
-from archive_client import archive_request, list_archive
+from archive_client import archive_request, list_archive, open_activity_video
 from cloud_upload import CloudUploadConfig
 from gemma_clip_test import MAX_TEST_BYTES, assess_test_clip
 from network_guess import likely_dvr_ip
@@ -757,6 +757,17 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             return self.send_html(INDEX_HTML)
         if parsed.path == "/activities":
             return self.send_html(ACTIVITY_HTML)
+        if parsed.path.startswith("/api/activity-video/"):
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            match = re.fullmatch(r"/api/activity-video/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})[.]mp4", parsed.path)
+            if not match:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            stream = open_activity_video(match[1])
+            if stream is None:
+                return self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            with stream:
+                return self.send_stream(stream, "video/mp4")
         if parsed.path.startswith("/api/activity-clip/"):
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.send_error(HTTPStatus.FORBIDDEN)
@@ -1416,8 +1427,12 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
         return self.send_file_path(media_path)
 
     def send_file_path(self, media_path):
-        file_size = media_path.stat().st_size
         content_type = mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
+        with media_path.open("rb") as file:
+            return self.send_stream(file, content_type)
+
+    def send_stream(self, file, content_type):
+        file_size = file.seek(0, 2)
         range_header = self.headers.get("Range", "")
         start = 0
         end = file_size - 1
@@ -1425,16 +1440,15 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
 
         if range_header.startswith("bytes="):
             range_value = range_header.split("=", 1)[1].split(",", 1)[0]
-            start_text, _separator, end_text = range_value.partition("-")
-            try:
-                if start_text:
-                    start = int(start_text)
-                if end_text:
-                    end = int(end_text)
-            except ValueError:
-                self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                return
-
+            match = re.fullmatch(r"([0-9]{0,18})-([0-9]{0,18})", range_value)
+            if not match or not any(match.groups()):
+                return self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            if match[1]:
+                start = int(match[1])
+                if match[2]:
+                    end = min(end, int(match[2]))
+            else:
+                start = max(0, file_size - int(match[2]))
             if start < 0 or end >= file_size or start > end:
                 self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 return
@@ -1449,15 +1463,14 @@ class SecurityCameraWebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         self.end_headers()
 
-        with media_path.open("rb") as file:
-            file.seek(start)
-            remaining = content_length
-            while remaining > 0:
-                chunk = file.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        file.seek(start)
+        remaining = content_length
+        while remaining > 0:
+            chunk = file.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     def read_json(self):
         content_length = int(self.headers.get("Content-Length", "0"))

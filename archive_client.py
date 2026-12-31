@@ -1,4 +1,12 @@
 """Authenticated access to this device's diagnostic archive."""
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from uuid import UUID
+from video_compat import ffmpeg_executable
+
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
@@ -28,3 +36,58 @@ def archive_request(path, payload=None, config=None, *, jpeg=False, timeout=5):
 
 def list_archive(kind, offset=0):
     return archive_request('/archive?' + urlencode({'kind': kind, 'offset': offset}))
+
+
+# A range probe and subsequent seeks must read the same file. Open each
+# reader under the lock so eviction cannot interrupt playback on the Pi.
+_video_lock = threading.Lock()
+_video_cache = {}
+_MAX_VIDEO_BYTES = 80 * 1024 * 1024
+
+
+def open_activity_video(media_id):
+    media_id = str(UUID(media_id))
+    grant = archive_request(f'/archive/{media_id}/read', timeout=12)
+    url = (grant or {}).get('read_url')
+    if not url or not url.startswith('https://'):
+        return None
+    with _video_lock:
+        if media_id in _video_cache:
+            return (Path(_video_cache[media_id].name) / 'play.mp4').open('rb')
+        ffmpeg = ffmpeg_executable()
+        if not ffmpeg:
+            return None
+        while len(_video_cache) >= 2:
+            _video_cache.pop(next(iter(_video_cache))).cleanup()
+        folder = tempfile.TemporaryDirectory(prefix='iris-play-')
+        source = Path(folder.name) / 'source.mp4'
+        output = source.with_name('play.mp4')
+        try:
+            deadline = time.monotonic() + 45
+            with urlopen(url, timeout=15) as response, source.open('wb') as dest:
+                if response.headers.get_content_type() not in ('video/mp4', 'application/octet-stream'):
+                    return None
+                while chunk := response.read(256 * 1024):
+                    if dest.tell() + len(chunk) > _MAX_VIDEO_BYTES or time.monotonic() > deadline:
+                        return None
+                    dest.write(chunk)
+                if dest.tell() != int(response.headers.get('Content-Length', dest.tell())):
+                    return None
+            subprocess.run([
+                ffmpeg, '-nostdin', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
+                '-threads', '1', '-f', 'mov', '-i', str(source), '-map', '0:v:0', '-an',
+                '-vf', "scale=trunc(min(960\\,iw)/2)*2:-2", '-pix_fmt', 'yuv420p',
+                '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '25', '-threads', '1',
+                '-fs', str(_MAX_VIDEO_BYTES), '-movflags', '+faststart', str(output)
+            ], timeout=120, check=True, stderr=subprocess.DEVNULL)
+            source.unlink()
+            if not 0 < output.stat().st_size < _MAX_VIDEO_BYTES:
+                return None
+            reader = output.open('rb')
+            _video_cache[media_id] = folder
+            return reader
+        except (OSError, ValueError, URLError, subprocess.SubprocessError):
+            return None
+        finally:
+            if media_id not in _video_cache:
+                folder.cleanup()

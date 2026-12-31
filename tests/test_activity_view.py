@@ -53,3 +53,23 @@ class ActivityPageTests(unittest.TestCase):
         h.send_response.assert_called_once_with(302)
         h.send_header.assert_any_call('Cache-Control','no-store')
         self.assertNotIn('href="/activities" target="_blank"', webapp.INDEX_HTML)
+
+    @patch('webapp.open_activity_video')
+    def test_archive_video_route(self, video):
+        uid = '12345678-1122-3344-5566-123456789012'
+        path = '/api/activity-video/' + uid + '.mp4'
+        self.get(path, 'cross-site').send_error.assert_called_once_with(403)
+        self.get(path + '/other').send_error.assert_called_once_with(404)
+        video.assert_not_called()
+        self.get(path).send_stream.assert_called_once_with(video.return_value, 'video/mp4')
+        video.assert_called_once_with(uid)
+        video.return_value = None
+        self.get(path).send_error.assert_called_once_with(503)
+
+    def test_video_ranges(self):
+        from io import BytesIO
+        for value, body in [('0-1', b'ab'), ('2-999', b'cde'), ('-2', b'de'), ('4-', b'e')]:
+            handler = MagicMock(headers={'Range': 'bytes=' + value})
+            webapp.SecurityCameraWebHandler.send_stream(handler, BytesIO(b'abcde'), 'video/mp4')
+            handler.send_response.assert_called_once_with(206)
+            handler.wfile.write.assert_called_once_with(body)
