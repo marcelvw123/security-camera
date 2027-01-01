@@ -121,6 +121,8 @@ class NotificationScenarioTests(unittest.TestCase):
                 for timestamp in (1, 2):
                     detector.take.return_value = (timestamp, 100, detections, detection_frame, details)
                     recorder.observe(frame, timestamp, True, [(5,5,15,45)], instant_areas=configured)
+                self.assertEqual(queue.call_count, int(should_send))
+                queue.reset_mock()
                 recorder.close()
                 snapshot = alert_frame_path(path)
                 if should_send:

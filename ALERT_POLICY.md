@@ -18,7 +18,10 @@ The recorder suppresses repeated observations immediately and marks a position s
 
 Matching uses positions, not vehicle identity. An unseen swap in the same place may go undetected. Large jumps may appear as a new arrival followed by a departure. Replays use separate short-term motion tracking and never update the live scene. Independent motion recording, raw analysis and person priority rules continue.
 
-WhatsApp person alerts follow the existing clip upload workflow. Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
+When WhatsApp alerts are enabled, a confirmed person triggers a three-second H.264 preview while the full recording continues. The preview includes up to two seconds of buffered footage and holds the confirmed frame for the remaining time. The API applies the existing assessment and recipient rules. Camera Archive keeps the full recording.
+
+The outbox uses the recording path for both submissions. A failed preview encode, a known upload failure before completion, or a negative or unavailable assessment that did not notify allows the completed clip to go through normal assessment. A missing completion response leaves the outcome unknown and prevents an automatic duplicate send.
+ Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
 
 ## Shared replay scenarios
 

@@ -542,11 +542,6 @@ class ObjectClipRecorder:
                                                      lead_seconds=lead, exact_trigger=exact_trigger)
                     from motion_clip_metadata import start_metadata
                     start_metadata(self.writer.path, sample_time, camera=self.alert_camera)
-                    if exact_trigger is not None:
-                        from object_alerts import alerts_enabled
-                        if alerts_enabled():
-                            from cloud_upload import save_alert_frame
-                            save_alert_frame(self.writer.path, captured)
                     self.end_time, self.next_frame = now + self.seconds, now
                     self.next_disk_check = now + 5
                     self.status_callback(True)
@@ -558,6 +553,12 @@ class ObjectClipRecorder:
             for _timestamp, labels, evidence, events, decisions, _source, _associations, _crop_result in checked:
                 if labels or events:
                     update_metadata(self.writer.path, labels, evidence, alerts=events, decisions=decisions)
+            if exact_trigger is not None:
+                from object_alerts import alerts_enabled, queue_preview
+                if alerts_enabled():
+                    from cloud_upload import save_alert_frame
+                    save_alert_frame(self.writer.path, captured)
+                    queue_preview(self.writer.path, self.alert_camera, self.preroll, exact_trigger[0])
         if self.writer:
             if now >= self.next_disk_check:
                 self.next_disk_check = now + 5

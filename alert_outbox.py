@@ -36,6 +36,20 @@ class AlertOutbox:
             db.commit()
             return (row[0], row[1], json.loads(row[2]), row[3]) if row else None
 
+    def defer_preview(self, path):
+        """Requeue the full clip only when the preview definitely did not notify."""
+        from motion_clip_metadata import load_metadata
+        key = str(Path(path).resolve())
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            # Serialize with enqueue. The finalizer marks recording false before
+            # enqueueing, so either it will insert later or we requeue here.
+            db.execute('BEGIN IMMEDIATE')
+            if (load_metadata(path) or {}).get('recording'):
+                db.execute("DELETE FROM alerts WHERE path=? AND status='sending'", (key,))
+            else:
+                db.execute("UPDATE alerts SET status='pending', updated=? WHERE path=? AND status='sending'",
+                           (time.time(), key))
+
     def finish(self, path, sent):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute('UPDATE alerts SET status=?,updated=? WHERE path=? AND status=?',

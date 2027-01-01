@@ -46,22 +46,33 @@ class CloudUploadConfig:
         )
 
 
+class PreviewDeferred(Exception):
+    """No notification was attempted. The full clip can safely be assessed."""
+
+
 def upload_file(
     file_path: str,
     metadata: Dict[str, Any],
     container: Optional[str] = None,
     config: Optional[CloudUploadConfig] = None,
 ) -> bool:
+    preview = metadata.get('clip_type') == 'alert_preview'
+
+    def before_completion_failure():
+        if preview:
+            raise PreviewDeferred
+        return False
+
     logging.info("Cloud upload started for file: %s", file_path)
     config = config or CloudUploadConfig.from_environment()
     if config is None:
         logging.info("Cloud upload skipped because API environment config is missing")
-        return False
+        return before_completion_failure()
 
     upload_file_path = Path(file_path)
     if not upload_file_path.is_file():
         logging.warning("Cloud upload skipped because file does not exist: %s", upload_file_path)
-        return False
+        return before_completion_failure()
 
     content_type = mimetypes.guess_type(upload_file_path.name)[0] or "application/octet-stream"
     upload_request = build_upload_url_request(config, upload_file_path, content_type, metadata, container=container)
@@ -74,18 +85,20 @@ def upload_file(
     upload_details = post_json(config, UPLOAD_URL_ENDPOINT, upload_request)
     if not upload_details:
         logging.warning("Cloud upload aborted because upload URL request failed for file: %s", upload_file_path)
-        return False
+        return before_completion_failure()
 
     upload_url = upload_details.get("upload_url") or upload_details.get("uploadUrl")
     if not upload_url:
         logging.warning("Cloud upload failed because /clips/upload-url did not return upload_url")
-        return False
+        return before_completion_failure()
 
     if not upload_to_blob(upload_url, upload_file_path, content_type):
         logging.warning("Cloud upload aborted because blob upload failed for file: %s", upload_file_path)
-        return False
+        return before_completion_failure()
 
     clip_id = upload_details.get("clip_id") or upload_details.get("clipId")
+    if preview and not clip_id:
+        raise PreviewDeferred
     if clip_id:
         logging.info("Reporting cloud upload completion for clip_id=%s", clip_id)
         result = complete_clip_upload(config, str(clip_id), upload_file_path, upload_details, metadata)
@@ -94,6 +107,11 @@ def upload_file(
             return False
         if 'whatsapp_alert' in result:
             logging.info('WhatsApp alert result for clip_id=%s: %s', clip_id, result['whatsapp_alert'])
+        if preview:
+            outcome = result.get('whatsapp_alert')
+            if outcome in ('skipped_not_suspicious', 'skipped_assessment_unavailable'):
+                raise PreviewDeferred
+            return outcome in ('sent', 'skipped_muted', 'skipped_throttled')
         if metadata.get('scenario') == 'object_detected' and result.get('whatsapp_alert') not in (
                 'sent', 'skipped_muted', 'skipped_not_suspicious', 'skipped_assessment_unavailable'):
             logging.error('WhatsApp object alert not confirmed for clip_id=%s: %s', clip_id, result.get('whatsapp_alert', 'missing result'))

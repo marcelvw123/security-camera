@@ -1,4 +1,4 @@
-"""Send completed object-positive clips through the existing WhatsApp API."""
+"""Send confirmed previews and completed clips through the existing WhatsApp API."""
 import logging
 import os
 import subprocess
@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from alert_outbox import AlertOutbox
-from cloud_upload import alert_frame_path, upload_clip
+from cloud_upload import PreviewDeferred, alert_frame_path, upload_clip
 from motion_clip_metadata import capture_utc, load_metadata
 from video_compat import ffmpeg_executable
 
@@ -43,6 +43,58 @@ def start_alert_worker(on_accepted=None):
     _wakeup.set()
 
 
+# Only the lead-in is ephemeral. The trigger JPEG and alert intent survive restart.
+_lead_ins = {}
+
+
+def queue_preview(path, camera, preroll, timestamp):
+    data = load_metadata(path) or {}
+    events = data.get('alert_events') or []
+    if not events or events[0].get('scenario') != 'instant_human' or not alert_frame_path(path).is_file():
+        return
+    frames = []
+    size = 0
+    for t, jpeg in reversed(preroll.frames):
+        if t >= timestamp:
+            continue
+        size += len(jpeg)
+        if t < timestamp - 2 or size > 2 * 1024 * 1024 or len(frames) == 8:
+            break
+        frames.append(jpeg)
+    key = Path(path).resolve()
+    with _lock:
+        if len(_lead_ins) >= 4:
+            _lead_ins.pop(next(iter(_lead_ins)))
+        _lead_ins[key] = frames[::-1]
+    queue_object_alert(path, camera, data['alert_objects'])
+
+
+def _preview_input(frame, lead):
+    import cv2
+    import numpy as np
+
+    trigger = cv2.imread(str(frame))
+    if trigger is None:
+        raise PreviewDeferred
+    h, w = trigger.shape[:2]
+    shape = (w - w % 2, h - h % 2)
+    # Normalize the camera stream and inference image to one even H.264 size.
+    def encode(image):
+        ok, jpeg = cv2.imencode('.jpg', cv2.resize(image, shape, interpolation=cv2.INTER_AREA))
+        if not ok:
+            raise PreviewDeferred
+        return jpeg.tobytes()
+
+    samples = []
+    for jpeg in lead:
+        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if image is not None:
+            samples.append(encode(image))
+    # Two seconds of context at most, ending on the confirmed frame for one second.
+    samples.extend([encode(trigger)] * (12 - len(samples)))
+    return b''.join(sample * 2 for sample in samples)
+
+
 def queue_object_alert(clip_path, camera, labels):
     labels = sorted({str(label) for label in labels if label})
     if not labels:
@@ -69,6 +121,10 @@ def _run(outbox):
             path, camera, labels, queued_at = item
             try:
                 sent = bool(_send(Path(path), camera, labels, queued_at))
+            except PreviewDeferred:
+                logging.info('Preview did not notify, deferring to full clip: %s', path)
+                outbox.defer_preview(path)
+                continue
             except Exception as exc:
                 logging.error('WhatsApp alert outcome uncertain (%s)', type(exc).__name__)
                 sent = False
@@ -83,14 +139,19 @@ def _run(outbox):
 
 def _send(clip_path, camera, labels, queued_at=None):
     started_at = datetime.now(timezone.utc)
+    data = load_metadata(clip_path) or {}
+    preview = data.get('recording', False)
+    with _lock:
+        lead = _lead_ins.pop(clip_path.resolve(), [])
     ffmpeg = ffmpeg_executable()
     if not ffmpeg:
+        if preview:
+            raise PreviewDeferred
         logging.error('WhatsApp alert not sent: ffmpeg is unavailable')
         return False
     metadata = {'camera': camera, 'source_name': camera, 'detected': labels,
                 'detected_objects': labels, 'clip_type': 'object_detection',
                 'scenario': 'object_detected', 'upload_on_motion': False}
-    data = load_metadata(clip_path) or {}
     stamp = capture_utc(data)
     if stamp:
         metadata['captured_at'] = stamp
@@ -109,14 +170,27 @@ def _send(clip_path, camera, labels, queued_at=None):
         metadata['detection_frame_jpeg_path'] = frame
     with tempfile.TemporaryDirectory(prefix='securitycamera-alert-') as folder:
         video = Path(folder) / clip_path.name
-        command = [ffmpeg, '-y', '-loglevel', 'error', '-i', str(clip_path), '-an',
+        source = ['-i', str(clip_path)]
+        stream = None
+        if preview:
+            if metadata['scenario'] != 'restricted_priority_area':
+                raise PreviewDeferred
+            metadata['clip_type'] = 'alert_preview'
+            source = ['-threads', '1', '-f', 'mjpeg', '-framerate', '8', '-i', 'pipe:0']
+            try:
+                stream = _preview_input(frame, lead)
+            except Exception as exc:
+                raise PreviewDeferred from exc
+        command = [ffmpeg, '-y', '-loglevel', 'error', '-filter_threads', '1', *source, '-an',
                    '-c:v', 'libx264', '-threads', '1', '-profile:v', 'baseline',
                    '-pix_fmt', 'yuv420p', '-vsync', '0', '-movflags', '+faststart',
                    '-preset', 'ultrafast', '-crf', '27', str(video)]
         try:
-            subprocess.run(command, check=True, capture_output=True, timeout=300)
+            subprocess.run(command, check=True, capture_output=True, input=stream, timeout=8 if preview else 300)
         except (OSError, subprocess.SubprocessError):
             logging.exception('WhatsApp alert video preparation failed: %s', clip_path)
+            if preview:
+                raise PreviewDeferred
             return False
         if queued_at is not None:
             metadata['alert_timing'] = {
