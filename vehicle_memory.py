@@ -25,6 +25,30 @@ def _box(item, width, height):
     return None
 
 
+def _appearance(frame, box):
+    """Compact brightness pattern at a fixed position, independent of stream size."""
+    if frame is None:
+        return None
+    import cv2
+    import numpy as np
+    height, width = frame.shape[:2]
+    l, t, r, b = (round(x*n) for x, n in zip(box, (width, height, width, height)))
+    if r-l < 16 or b-t < 12:
+        return None
+    small = cv2.resize(frame[t:b, l:r], (16, 12), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    if gray.std() < 10:  # Blank or low-contrast views cannot confirm occupancy.
+        return None
+    return np.packbits(gray > gray.mean()).tobytes().hex()
+
+
+def _unchanged(reference, sample):
+    if not reference or not sample:
+        return False
+    # Allow up to 12% of the 192 cells to change with noise and exposure.
+    return bin(int(reference, 16) ^ int(sample, 16)).count('1') <= 23
+
+
 def _overlap(a, b):
     area = lambda x: (x[2]-x[0]) * (x[3]-x[1])
     intersection = max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
@@ -84,7 +108,7 @@ class VehicleMemory:
         except (sqlite3.Error, OSError, ValueError):
             logging.warning('Vehicle memory checkpoint failed. Tracking continues in memory.')
 
-    def observe(self, detections, width, height, now, view):
+    def observe(self, detections, width, height, now, view, *, frame=None):
         """Return detection indices with new or relocated vehicles on valid scans."""
         if not math.isfinite(now) or width <= 0 or height <= 0:
             return {}
@@ -118,15 +142,24 @@ class VehicleMemory:
             if i in used or j in matched or score < .12:
                 continue
             p, box = self.positions[j], current[i]
-            if not _same_position(p['box'], box):
+            anchor = p['box']
+            sample = _appearance(frame, anchor)
+            # A crop may lose the roof while both sides and wheels stay put.
+            same_base = (max(abs(anchor[k]-box[k]) for k in (0, 2)) <= .08*(anchor[2]-anchor[0])
+                         and abs(anchor[3]-box[3]) <= .08*(anchor[3]-anchor[1])
+                         and _unchanged(p.get('appearance'), sample))
+            if not _same_position(anchor, box) and not same_base:
                 # Moving away invalidates the old position in this same scan.
                 changes[i] = 'moved'
                 transition('moved', p)
-                p.update(box=box, since=now, stationary=False)
+                p.update(box=box, since=now, stationary=False, appearance=None)
+                sample = _appearance(frame, box)
                 dirty = True
             elif not p['stationary'] and now-p['since'] >= STATIONARY_SECONDS:
                 p['stationary'] = True
                 dirty = True
+            if not any(_overlap(p['box'], person) > 0 for person in people):
+                p['appearance'] = sample
             dirty |= bool(p['misses'])
             p.update(last=now, misses=0, missing_since=None)
             used.add(i)
@@ -137,6 +170,10 @@ class VehicleMemory:
             if j not in matched:
                 if any(_overlap(p['box'], box) > 0 for box in people):
                     p.update(misses=0, missing_since=None)
+                elif _unchanged(p.get('appearance'), _appearance(frame, p['box'])):
+                    # Refresh occupancy, never the reference, on a detector miss.
+                    dirty |= bool(p['misses'])
+                    p.update(last=now, misses=0, missing_since=None)
                 else:
                     if not p['misses']:
                         p['missing_since'] = now
@@ -153,12 +190,18 @@ class VehicleMemory:
         # Prefer a matched track, then the wider view for a new position.
         for i in sorted(current, key=lambda k: current[k][2]-current[k][0], reverse=True):
             box = current[i]
-            if i in used or any(detections[j]['label'] == detections[i]['label']
+            # Cars, trucks and buses can be alternate labels for the same
+            # parked van. Keep an overlapping motorcycle independent.
+            label = detections[i]['label']
+            if i in used or any((label == detections[j]['label'] or
+                                 'motorcycle' not in (label, detections[j]['label']))
                                 and _partial_view(box, current[j]) for j in used):
                 continue
             used.add(i)
-            p = dict(box=box, label=detections[i]['label'], first=now, since=now, last=now,
-                     stationary=False, misses=0, missing_since=None)
+            p = dict(box=box, label=label, first=now, since=now, last=now,
+                     stationary=False, misses=0, missing_since=None, appearance=None)
+            if not any(_overlap(box, person) > 0 for person in people):
+                p['appearance'] = _appearance(frame, box)
             retained.append(p)
             if not baseline:
                 changes[i] = 'arrived'

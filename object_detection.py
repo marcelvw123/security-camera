@@ -237,7 +237,7 @@ class SharedObjectDetector:
                         labels.update(item['label'] for item in crop_result.get('full_frame_detections', []))
                         self.last_processed = (frame_id, camera, preview, sorted(labels), bool(crop_result.get('error')), detector_view)
                         self.results[camera] = (timestamp, frame.shape[1], detections,
-                                                frame if detections or mode == 'scene' else None, crop_result)
+                                                frame, crop_result)
         except Exception:
             logging.exception('Object detection stopped')
             with self.condition:
@@ -474,7 +474,7 @@ class ObjectClipRecorder:
                 # between a high-resolution main frame and its paired substream.
                 size = (detector_view or {}).get('display_size', frame.shape[1::-1])
                 view = [list(size), [list(area) for area in excluded_areas]]
-                changes = self.memory.observe(raw, width, height, stamp.timestamp(), view)
+                changes = self.memory.observe(raw, width, height, stamp.timestamp(), view, frame=captured)
                 moving = set(changes)
                 for i, state in changes.items():
                     decisions.append(f"{raw[i]['label']} {state}")

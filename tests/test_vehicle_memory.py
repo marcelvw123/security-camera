@@ -77,6 +77,47 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(len(self.memory.positions), 1)
         self.assertEqual(self.memory.observe([part, full, other], 1280, 720, 4, 'front'), {2: 'arrived'})
 
+    def test_parked_vehicle_survives_misses_then_leaves_and_returns(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        frame[45:115, 55:145] = 175
+        frame[55:85, 70:130] = 50
+        def observe(t, items, pixels):
+            return self.memory.observe(items, 640, 360, t, 'front', frame=pixels)
+        self.assertEqual(observe(1, [vehicle(label='bus')], frame), {})
+        observe(301, [vehicle()], frame)
+        self.memory = VehicleMemory(self.db, 'front')
+        for t in range(361, 1502, 60):
+            observe(t, [], frame + 20)
+        self.assertEqual(observe(1502, [vehicle(label='truck')], frame), {})
+        self.assertTrue(self.memory.positions[0]['stationary'])
+        self.assertEqual(self.memory.history, [])
+        empty = 220 - frame
+        for t in (1510, 1516, 1522):
+            observe(t, [], empty)
+        self.assertEqual(self.memory.history[-1]['kind'], 'departed')
+        self.assertEqual(observe(1523, [vehicle()], frame), {0: 'arrived'})
+
+    def test_vanwyks_mixed_labels_and_short_crop(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        frame[250:320, 450:580] = 160
+        bus = dict(label='bus', box=[437, 141, 947, 334])
+        car = dict(label='car', box=[443, 196, 601, 330])
+        short = dict(label='car', box=[436, 260, 605, 330])
+        def observe(t, *items):
+            return self.memory.observe(items, 1280, 720, t, 'front', frame=frame)
+        observe(1, car)
+        self.assertEqual(observe(2, short), {})
+        self.assertEqual(observe(3, car, bus), {})
+        self.assertEqual(observe(4, bus, car), {})
+        self.assertEqual(len(self.memory.positions), 1)
+        self.assertEqual(observe(5, dict(car, box=[510, 196, 668, 330])), {0: 'moved'})
+
+    def test_motorcycle_beside_bus_is_independent(self):
+        bus = dict(label='bus', box=[437, 141, 947, 334])
+        bike = dict(label='motorcycle', box=[443, 196, 601, 330])
+        self.memory.observe([bus], 1280, 720, 1, 'front')
+        self.assertEqual(self.memory.observe([bus, bike], 1280, 720, 2, 'front'), {1: 'arrived'})
+
     def test_rolling_vehicle_releases_old_position(self):
         self.scan(1, vehicle(), vehicle(400))
         for t in range(2, 5):
