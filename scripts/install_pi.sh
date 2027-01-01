@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_DIR="${APP_DIR:-/home/marcelvw/securitycamera}"
-APP_USER="${APP_USER:-marcelvw}"
+APP_DIR="${APP_DIR:-$HOME/securitycamera}"
+APP_USER="${APP_USER:-$(id -un)}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -59,23 +59,28 @@ PY
 pip install --no-cache-dir --no-deps -r requirements-headless.txt
 pip install --no-cache-dir --no-deps polars ultralytics-thop
 
-echo "Installing systemd units..."
-sudo cp deploy/systemd/security-camera-headless.service /etc/systemd/system/
-sudo cp deploy/systemd/security-camera-start.timer /etc/systemd/system/
-sudo cp deploy/systemd/security-camera-stop.service /etc/systemd/system/
-sudo cp deploy/systemd/security-camera-stop.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now security-camera-start.timer
-sudo systemctl enable --now security-camera-stop.timer
+if [[ -d models/yolo26n_arm_960 ]]; then
+  bash scripts/install_arm_pi.sh
+fi
 
-echo
-echo "Install complete."
-echo
-echo "Next, run first-time setup if headless_config.json does not exist:"
-echo "  cd ${APP_DIR}"
-echo "  . .venv/bin/activate"
-echo "  python headless.py"
-echo
-echo "Manual service test:"
-echo "  sudo systemctl start security-camera-headless.service"
-echo "  journalctl -u security-camera-headless.service -f"
+echo "Installing web service for $(id -un)..."
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+mkdir -p "$unit_dir"
+python - "$unit_dir" <<'PYTHON'
+from pathlib import Path
+import sys
+
+unit = "security-camera-web-user.service"
+template = (Path("deploy/systemd") / unit).read_text()
+app_dir = Path.cwd()
+if app_dir != Path.home() / "securitycamera":
+    template = template.replace("%h/securitycamera", str(app_dir).replace("%", "%%"))
+(Path(sys.argv[1]) / unit).write_text(template)
+PYTHON
+systemctl --user daemon-reload
+
+echo "Complete the model, dependency and .env setup in RASPBERRY_PI_INSTALL.md."
+echo "Before starting, stop any previous camera instance and disable legacy timers."
+echo "  loginctl enable-linger $(id -un)"
+echo "  systemctl --user enable --now security-camera-web-user.service"
+echo "  journalctl --user -u security-camera-web-user.service -f"

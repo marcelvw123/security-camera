@@ -4,14 +4,28 @@ Use 64-bit Raspberry Pi OS on a Pi 5 with 2 GB RAM. Install the app and its Pyth
 
 Configure the device's API URL, device ID and device token in `.env`. Set `OBJECT_DETECTION_ENABLED=true` and supply the models required by the configured detector. Set `WHATSAPP_OBJECT_ALERTS_ENABLED=true` only when recipients and the API are configured. Draw a person priority area on each camera that should send daytime person alerts. Overnight (23:00 to 05:00 South Africa time), the full camera view is the person priority area. Motion gates live full-frame inference. Camera exclusions suppress motion and detections whose box centers fall inside an excluded area. Detection is probabilistic; measure results separately for every camera and lighting condition.
 
-The web detector prefers YOLO26n NCNN at 960 pixels with CLAHE contrast enhancement and a 35% confidence threshold. Install the runtime with `.venv/bin/python -m pip install ncnn==1.0.20261020`. Copy the complete export to `models/yolo26n_ncnn_model`. The weights stay outside Git. To generate the export on a workstation with the project dependencies and `models/yolo26n.pt`, run
+## First installation on Pi 5
+
+Use 64-bit Raspberry Pi OS Trixie with Python 3.13. From the Mac workspace run `bash pi-first-install/deploy.sh username@pi-address` with the new Pi's SSH login. Use a fresh account or a new Pi without an existing ~/securitycamera directory. To resume after an interrupted dependency install, run `cd ~/securitycamera && bash setup.sh` on the Pi. The first install enables detection and leaves alerts and archiving off.
+
+The bundle includes the Arm v0.2.0 Linux wheel, the 960 export and the NCNN fallback. Setup checks SHA-256 hashes and tests a combined detector input before starting the service. Leave OBJECT_MODEL_PATH unset for Arm selection. Check the log for `Live object detector loaded Arm 960`. In Shared detector, queued images show original frames. YOLO input shows the full view above the motion crop when local motion fits. Auto uses wide decoded frames directly when pixel aspect information is absent. Native mode, narrow views and scene-wide motion can show a full frame alone.
+
+To rebuild from the application directory, put Arm's release wheel `arm_yolo26n-0.2.0-py3-none-manylinux_2_41_aarch64.whl` in models/, the 960 model.bin and manifest.json in models/yolo26n_arm_960/ and the complete NCNN export in models/yolo26n_ncnn_model/. The 960 export from scripts/install_arm_replay_mac.sh is under .venv-arm960/yolo26n_arm_960/. Package the current working files with the following command. Code-only and OTA archives omit these assets.
+
+```sh
+PACKAGE_PATH=../pi-first-install/camera.tar.gz bash scripts/package_pi.sh --first-install
+```
+
+## NCNN fallback
+
+The fallback uses YOLO26n NCNN at 960 pixels with CLAHE contrast enhancement and a 35% confidence threshold. Install the runtime with `.venv/bin/python -m pip install ncnn==1.0.20261020`. Copy the complete export to `models/yolo26n_ncnn_model`. The weights stay outside Git. To generate the export on a workstation with the project dependencies and `models/yolo26n.pt`, run
 
 ```sh
 .venv/bin/python -m pip install ncnn==1.0.20261020 pnnx==20261020
 .venv/bin/python -c 'from ultralytics import YOLO; YOLO("models/yolo26n.pt").export(format="ncnn", half=True, imgsz=960, device="cpu")'
 ```
 
-Restart the web service after copying the export. Check the log for `Live object detector loaded model=yolo26n_ncnn_model`. If the export files are absent and no override is set, the web app falls back to `models/yolo11n.pt`. An explicit `OBJECT_MODEL_PATH` takes precedence. Set it to `models/yolo11n.pt` to roll back. The replay runner lists YOLO26n NCNN separately from the PyTorch model.
+Restart the web service after copying the export. When running the fallback, check the log for `Live object detector loaded model=yolo26n_ncnn_model`. If the export files are absent and no override is set, the web app falls back to `models/yolo11n.pt`. An explicit `OBJECT_MODEL_PATH` takes precedence. Set it to `models/yolo11n.pt` to roll back. The replay runner lists YOLO26n NCNN separately from the PyTorch model.
 
 For the YOLO26s trial, install the NCNN package in the camera virtual environment, place the 960-pixel NCNN export under `models/yolo26s_ncnn_model`, and set `OBJECT_MODEL_PATH=models/yolo26s_ncnn_model`.
 
@@ -24,6 +38,10 @@ On each running camera, select **Motion sensitivity**, choose a level from 1 to 
 Select up to four cameras in the console and set sensitivity and exclusion areas individually. Selected cameras are stored privately under `~/.local/state/securitycamera/cameras.json` and restored after a process restart. The file contains camera credentials and must remain private to the Pi user. Stop a camera in the console if it should not restart. The web service template is `deploy/systemd/security-camera-web-user.service`; install it under `~/.config/systemd/user/`, enable lingering using `loginctl enable-linger`, and enable the service only after stopping any existing instance. Never run both the old headless detector and the web app for the same cameras.
 
 For remote support, enable Raspberry Pi Connect and link it to the owner's Raspberry Pi account with `rpi-connect signin`. Keep lingering enabled so remote shell works after reboot. Follow the official Raspberry Pi Connect documentation for account linking and troubleshooting.
+
+## Retiring the old overnight schedule
+
+The web service runs continuously. On existing installations, check `systemctl list-timers --all 'security-camera-*'` and `systemctl is-active security-camera-headless.service`. If the headless detector still provides coverage, schedule a handover before stopping it. Once the web setup is ready, disable any installed legacy timers with `sudo systemctl disable --now security-camera-start.timer security-camera-stop.timer`. Stop the headless service if active, then start the web service and verify that the expected cameras have fresh frames at `http://localhost:8080/api/health`. Updating the repository alone does not disable installed timers.
 
 ## HDMI TV mode
 
