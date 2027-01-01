@@ -59,3 +59,7 @@ The app writes cases through the shared replay API. Set `REPLAY_SCENARIOS_API_UR
 When the archive records the live trigger position, the case includes the
 capture time and the offset within the original video. Training still requires
 clean frames and human-reviewed bounding boxes.
+
+### WhatsApp timing
+
+Select **Alert videos** for a seven-day summary across the selected home's filenames. Select a clip to see each recipient message separately, without phone numbers. The summary averages accepted messages starting at the confirmed detection frame. The delivery average uses only confirmed provider receipts. A missing receipt can mean an older alert or a pending callback. The assessment is part of processing. Additional Pi stages are available for updated senders. The database account needs SELECT on WhatsAppMessages and ClipAssessments for timing to appear.

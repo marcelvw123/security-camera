@@ -11,13 +11,63 @@ const scenarioNames = {
  two_or_more_people:'Two or more people',
  object_detected:'Object detected (specific rule unavailable)'
 };
+function seconds(ms){
+ return ms == null ? 'Unknown' : (Number(ms)/1000).toFixed(1)+' s';
+}
+function showTimingSummary(t){
+ const summary=$('timing-summary');
+ if(!summary) return;
+ summary.replaceChildren();
+ summary.hidden=!t;
+ if(!t) return;
+ summary.append(text('strong','Last 7 days · '+($('device').selectedOptions[0]?.textContent || 'All homes')+' · all filenames'));
+ if(!t.Accepted){
+  summary.append(text('p','No accepted alerts with a recorded detection time.'));
+  return;
+ }
+ summary.append(text('p',t.Incidents+' incidents · '+t.Accepted+' messages · average to acceptance '+seconds(t.AcceptedMs)+
+  ' · '+t.Delivered+' confirmed deliveries'+(t.Delivered?' averaging '+seconds(t.DeliveredMs):'')));
+ summary.append(text('span','Before upload '+seconds(t.BeforeUploadMs)+' · upload '+seconds(t.UploadMs)+
+  ' · processing '+seconds(t.ProcessingMs)+' · WhatsApp request '+seconds(t.SubmitMs)));
+}
+function alertBreakdown(rows){
+ const section=document.createElement('section');
+ section.className='detail timing';
+ section.append(text('h3','WhatsApp timing'));
+ const first=rows[0];
+ const line=(name,ms)=>{
+  if(ms==null) return;
+  const row=document.createElement('div');
+  row.append(text('span',name),text('strong',seconds(ms)));
+  section.append(row);
+ };
+ if(first.CaptureToQueueMs==null) line('Before upload',first.BeforeUploadMs);
+ else {
+  line('Detection to clip queued',first.CaptureToQueueMs);
+  line('Queue wait',first.QueueMs);
+  line('Video preparation',first.PreparationMs);
+  line('Upload request',first.RequestMs);
+ }
+ line('Upload and verification',first.UploadMs);
+ for(const [i,r] of rows.entries()){
+  section.append(text('h4','Message '+(i+1)+' · '+(r.FailedAt?'Delivery failed':r.DeliveredMs!=null?'Delivered':r.Status==='sent'?'Accepted, delivery unconfirmed':r.Status.replaceAll('_',' '))));
+  line('Processing before send',r.ProcessingMs);
+  line('Of which assessment',r.AssessmentMs);
+  line('WhatsApp request',r.SubmitMs);
+  line('Detection to acceptance',r.AcceptedMs);
+  line('After acceptance',r.AfterAcceptanceMs);
+  line('Detection to delivery',r.DeliveredMs);
+ }
+ section.append(text('p','Times start at the confirmed detection frame. WhatsApp reports delivery to the device. Phone notification times are unavailable.','note'));
+ return section;
+}
 function show(item, row){
  if(state.selected===item) return;
  state.selected=item;
  const previous=$('items').querySelector('.selected');
  if(previous) previous.classList.remove('selected');
  row.classList.add('selected');
- const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],[item.TimeSource+' time',item.IncidentAt && date(item.IncidentAt)],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected objects',Array.isArray(item.DetectedObjects) ? JSON.stringify(item.DetectedObjects) : null],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);panel.append(replayReview(item));}
+ const panel=$('viewer');panel.replaceChildren();const media=document.createElement(item.Kind==='image'?'img':'video');media.className='preview';if(media.tagName==='VIDEO'){media.controls=true;media.playsInline=true;media.preload='metadata';}else media.alt='Detection image';media.src=`/api/${item.Kind==='image'?'content':'play'}/${item.Kind==='alert'?'alert':'archive'}/${encodeURIComponent(item.DeviceId)}/${encodeURIComponent(item.Id)}`;media.addEventListener('error',()=>{if(!panel.querySelector('.media-error'))panel.append(text('p','Unable to play this media. Please try another clip.','media-error'));});panel.append(media,text('h2',item.DeviceName || item.DeviceId,'detail-title'));const info=document.createElement('div');info.className='detail';const fields=[['Type',item.Kind],[item.TimeSource+' time',item.IncidentAt && date(item.IncidentAt)],['Archived',date(item.CreatedAt)],['Device',item.DeviceId],['Camera',item.Camera],['Filename',item.Filename],['Review',item.Review],['Detected objects',Array.isArray(item.DetectedObjects) ? JSON.stringify(item.DetectedObjects) : null],['Detected',item.Summary],['Scenario',item.Kind==='alert' ? (item.Scenarios?.map(name=>Object.hasOwn(scenarioNames,name) ? scenarioNames[name] : name.replaceAll('_',' ')).join(', ') || 'Unavailable') : null]];for(const [label,value] of fields){if(!value)continue;const row=document.createElement('div');row.append(text('strong',`${label}: `),document.createTextNode(value));info.append(row);}panel.append(info);if(item.Timings?.length)panel.append(alertBreakdown(item.Timings));panel.append(replayReview(item));}
 function replayReview(item) {
  const still = item.Kind === 'image';
  const source = item.Kind === 'alert' ? 'alert' : 'archive';
@@ -119,6 +169,13 @@ function renderItems(){
   if(item.HasAlert) badges.append(text('span','Alert','badge badge-alert'));
   top.append(text('strong',item.DeviceName||item.DeviceId),badges);
   row.append(top,text('p',item.TimeSource+' · '+date(item.IncidentAt || item.CreatedAt),'incident-time'),text('p',item.Camera?`${item.Camera} · ${item.Filename}`:item.Filename));
+  if(item.Timings?.length){
+   const sent=item.Timings.filter(t=>t.Status==='sent');
+   const confirmed=sent.filter(t=>t.DeliveredMs!=null);
+   if(sent.length) row.append(text('p',confirmed.length
+    ? 'Delivered '+confirmed.length+'/'+sent.length+' · slowest '+seconds(Math.max(...confirmed.map(t=>t.DeliveredMs)))
+    : 'Accepted in '+seconds(sent[0].AcceptedMs)+' · no confirmed delivery','incident-time'));
+  }
   row.addEventListener('click',()=>{
    const selection=window.getSelection();
    if(selection && !selection.isCollapsed && selection.containsNode(row,true)) return;
@@ -133,7 +190,7 @@ function renderItems(){
   target.append(row);
  }
 }
-async function load(){const request=++state.request;$('status').textContent='Loading…';try{const params=new URLSearchParams({device:$('device').value,kind:$('kind').value,page:String(state.page),filename:$('filename').value.trim()});const data=await api('/api/media?'+params);if(request!==state.request)return;state.items=data.items;state.hasMore=data.hasMore;state.selected=null;$('viewer').replaceChildren();const empty=document.createElement('div');empty.className='empty';empty.append(text('span','▣','empty-icon'),text('h2','Select an item'),text('p','Choose a recording or image to review it here.'));$('viewer').append(empty);renderItems();$('page').textContent=`Page ${state.page}`;$('previous').disabled=state.page===1;$('next').disabled=!state.hasMore;$('status').textContent=`${data.items.length} shown`;}catch(e){if(request===state.request)$('status').textContent=e.message;}}
+async function load(){const request=++state.request;$('status').textContent='Loading…';try{const params=new URLSearchParams({device:$('device').value,kind:$('kind').value,page:String(state.page),filename:$('filename').value.trim()});const data=await api('/api/media?'+params);if(request!==state.request)return;showTimingSummary(data.timing);state.items=data.items;state.hasMore=data.hasMore;state.selected=null;$('viewer').replaceChildren();const empty=document.createElement('div');empty.className='empty';empty.append(text('span','▣','empty-icon'),text('h2','Select an item'),text('p','Choose a recording or image to review it here.'));$('viewer').append(empty);renderItems();$('page').textContent=`Page ${state.page}`;$('previous').disabled=state.page===1;$('next').disabled=!state.hasMore;$('status').textContent=`${data.items.length} shown`;}catch(e){if(request===state.request){showTimingSummary(null);$('status').textContent=e.message;}}}
 async function init(){try{const homes=await api('/api/homes');for(const home of homes){const option=document.createElement('option');option.value=home.DeviceId;option.textContent=home.Name?`${home.Name} (${home.DeviceId})`:home.DeviceId;$('device').append(option);}await load();}catch(e){if(!$('application').classList.contains('hidden'))$('status').textContent=e.message;}}
 let filenameTimer;
 $('filename').addEventListener('input',()=>{clearTimeout(filenameTimer);filenameTimer=setTimeout(()=>{state.page=1;load();},250);});

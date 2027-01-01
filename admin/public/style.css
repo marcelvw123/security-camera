@@ -42,3 +42,11 @@
 .recipient-devices input[type=checkbox]{width:18px;min-height:18px;margin:0;padding:0;accent-color:#087f72}
 
 #items .item, #items .item *, .detail, .detail *, .detail-title { -webkit-user-select: text; user-select: text; }
+
+.timing {margin:1rem 0;border-top:1px solid #94a3b84d;font-variant-numeric:tabular-nums}
+.timing h3,.timing h4 {margin:1em 0 .45em}
+.timing div {display:flex;justify-content:space-between;gap:1rem;padding:.2rem 0}
+.timing div strong {white-space:nowrap}
+#timing-summary {margin:1rem 0;padding:1rem;background:#edf8f6;color:#12463e;border-radius:10px;font-size:.92rem;line-height:1.5}
+#timing-summary p {margin:.35rem 0}
+#timing-summary span {font-size:.85rem}

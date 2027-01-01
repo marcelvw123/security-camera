@@ -210,9 +210,11 @@ let captureSchema;
 async function captureFields(db) {
  if (!captureSchema || captureSchema.until < Date.now()) {
   const {recordset:[row]} = await db.request().query(`
-   SELECT COL_LENGTH('dbo.VideoClips','CapturedAt') AS clips,
+   SELECT HAS_PERMS_BY_NAME('dbo.WhatsAppMessages','OBJECT','SELECT') &
+          HAS_PERMS_BY_NAME('dbo.ClipAssessments','OBJECT','SELECT') AS timing,
+          COL_LENGTH('dbo.VideoClips','CapturedAt') AS clips,
           COL_LENGTH('dbo.MediaArchive','CapturedAt') AS archive`);
-  captureSchema = {until:Date.now()+30000,
+  captureSchema = {timing:Boolean(row.timing && row.clips),until:Date.now()+30000,
    clip:row.clips ? 'COALESCE(v.CapturedAt,v.SourceCreatedAt)' : 'v.SourceCreatedAt',
    archive:row.archive ? 'm.CapturedAt' : 'CAST(NULL AS datetime2)'};
  }
@@ -335,13 +337,54 @@ app.put(replayCaseRoute,replayIdentity,express.json({limit:'12kb'}),async(req,re
  await replayManifest.save(draft);
  res.json({draft});
 } catch(error){next(error);} });
+const alertTimes = `SELECT v.DeviceId,v.Camera,v.ClipId,w.MessageId,w.Status,v.CapturedAt,w.SentAt AS AcceptedAt,
+  receipt.ProviderSentAt AS ProviderSentAt,receipt.DeliveredAt AS DeliveredAt,receipt.FailedAt AS FailedAt,
+  DATEDIFF_BIG(ms,v.CapturedAt,times.PiQueuedAt) AS CaptureToQueueMs,
+  DATEDIFF_BIG(ms,times.PiQueuedAt,times.PiStartedAt) AS QueueMs,
+  DATEDIFF_BIG(ms,times.PiStartedAt,times.PiReadyAt) AS PreparationMs,
+  DATEDIFF_BIG(ms,times.PiReadyAt,v.CreatedAt) AS RequestMs,
+  DATEDIFF_BIG(ms,v.CapturedAt,v.CreatedAt) AS BeforeUploadMs,
+  DATEDIFF_BIG(ms,v.CreatedAt,v.CompletedAt) AS UploadMs,
+  DATEDIFF_BIG(ms,v.CompletedAt,a.CreatedAt) AS AssessmentMs,
+  DATEDIFF_BIG(ms,v.CompletedAt,w.SendingAt) AS ProcessingMs,
+  DATEDIFF_BIG(ms,w.SendingAt,w.SentAt) AS SubmitMs,
+  DATEDIFF_BIG(ms,v.CapturedAt,w.SentAt) AS AcceptedMs,
+  DATEDIFF_BIG(ms,w.SentAt,receipt.DeliveredAt) AS AfterAcceptanceMs,
+  DATEDIFF_BIG(ms,v.CapturedAt,receipt.DeliveredAt) AS DeliveredMs,
+  DATEDIFF_BIG(ms,receipt.DeliveredAt,receipt.ReceivedAt) AS CallbackMs
+FROM dbo.VideoClips v
+JOIN dbo.WhatsAppMessages w ON w.ClipId=v.ClipId
+LEFT JOIN dbo.ClipAssessments a ON a.ClipId=v.ClipId
+LEFT JOIN dbo.WhatsAppMessages pi ON pi.MessageId=CONCAT(N'timing_',v.ClipId) AND pi.Endpoint=N'whatsapp:clip-timing'
+OUTER APPLY OPENJSON(CASE WHEN ISJSON(pi.RequestPayload)=1 THEN pi.RequestPayload END)
+ WITH (PiQueuedAt datetime2(3) '$.queued', PiStartedAt datetime2(3) '$.started', PiReadyAt datetime2(3) '$.ready') times
+OUTER APPLY (
+ SELECT MAX(CASE WHEN r.MessageType='sent' THEN t.ProviderAt END) AS ProviderSentAt,
+   MAX(CASE WHEN r.MessageType='delivered' THEN t.ProviderAt END) AS DeliveredAt,
+   MAX(CASE WHEN r.MessageType='failed' THEN t.ProviderAt END) AS FailedAt,
+   MAX(CASE WHEN r.MessageType='delivered' THEN COALESCE(r.UpdatedAt,r.CreatedAt) END) AS ReceivedAt
+ FROM dbo.WhatsAppMessages r
+ CROSS APPLY OPENJSON(CASE WHEN ISJSON(r.RequestPayload)=1 THEN r.RequestPayload END)
+   WITH (ProviderAt datetime2(3) '$.providerAt') t
+ WHERE r.MetaMessageId=w.MetaMessageId AND r.MetaMessageId COLLATE Latin1_General_100_BIN2=w.MetaMessageId
+   AND r.Endpoint=N'whatsapp:receipt'
+) receipt
+WHERE w.Endpoint=N'/clips/:clipId/complete' AND w.MessageType=N'template'`;
+const timingSummary = `
+ SELECT COUNT(DISTINCT ClipId) AS Incidents,COUNT(*) AS Accepted,COUNT(DeliveredMs) AS Delivered,
+   AVG(BeforeUploadMs) AS BeforeUploadMs,AVG(UploadMs) AS UploadMs,
+   AVG(ProcessingMs) AS ProcessingMs,AVG(SubmitMs) AS SubmitMs,
+   AVG(AcceptedMs) AS AcceptedMs,AVG(DeliveredMs) AS DeliveredMs
+ FROM (${alertTimes}) t
+ WHERE t.Status=N'sent' AND t.CapturedAt>=DATEADD(day,-7,SYSUTCDATETIME())
+   AND (@device=N'' OR t.DeviceId=@device)`;
 const kinds=new Set(['all','motion','object','image','alerts']);
 app.get('/api/media',async(req,res,next)=>{try {
  const kind=String(req.query.kind || 'all'); const device=String(req.query.device || ''); const page=Number(req.query.page || 1);
  const filename=String(req.query.filename || '').trim();
  if(!kinds.has(kind)||device.length>100||filename.length>255||!Number.isInteger(page)||page<1||page>10000) return res.status(400).json({error:'Invalid filter'});
  const db=await pool(), request=db.request().input('device',sql.NVarChar(100),device).input('offset',sql.Int,(page-1)*30).input('take',sql.Int,31).input('filename',sql.NVarChar(255),filename);
- const {clip,archive}=await captureFields(db);
+ const {clip,archive,timing}=await captureFields(db);
  let query;
  if(kind==='alerts') query=`
   WITH alert_page AS (
@@ -359,6 +402,11 @@ app.get('/api/media',async(req,res,next)=>{try {
   )
   SELECT v.ClipId AS Id,v.DeviceId,d.Name AS DeviceName,v.Filename,v.Camera,v.ContentType,v.CreatedAt,
    v.IncidentAt,v.Detected AS Summary,v.Scenario AS Scenario,
+   ${timing ? `(SELECT t.Status,t.CaptureToQueueMs,t.QueueMs,t.PreparationMs,t.RequestMs,
+     t.BeforeUploadMs,t.UploadMs,t.AssessmentMs,t.ProcessingMs,t.SubmitMs,t.AcceptedMs,
+     t.AfterAcceptanceMs,t.DeliveredMs,t.FailedAt
+     FROM (${alertTimes}) t WHERE t.ClipId=v.ClipId AND t.DeviceId=v.DeviceId
+     ORDER BY t.AcceptedAt,t.MessageId FOR JSON PATH)` : 'NULL'} AS TimingJson,
    JSON_QUERY(CASE WHEN ISJSON(a.MetadataJson)=1 THEN a.MetadataJson END,'$.detections.alert_events') AS AlertEvents,
    CAST(NULL AS nvarchar(20)) AS Review,N'alert' AS Kind
   FROM alert_page v
@@ -404,12 +452,13 @@ app.get('/api/media',async(req,res,next)=>{try {
    JOIN dbo.MediaArchive m ON m.DeviceId=p.DeviceId AND m.MediaId=p.MediaId
    ORDER BY m.CreatedAt DESC,m.MediaId DESC,m.DeviceId DESC OPTION (RECOMPILE)`;
  }
- const rows=kind==='alerts' ? (await request.query(query)).recordset :
+ const alerts=kind==='alerts' ? await request.query(query+(timing ? ';'+timingSummary : '')) : null;
+ const rows=alerts ? alerts.recordset :
   await incidentPage(async (skip,size)=>{
    request.replaceInput('offset',sql.Int,skip).replaceInput('take',sql.Int,size);
    return (await request.query(query)).recordset;
   },(page-1)*30,31);
- const items=rows.slice(0,30).map(({AlertEvents,...row})=>{
+ const items=rows.slice(0,30).map(({AlertEvents,TimingJson,...row})=>{
   if (row.Kind==='object') {
    const objects=JSON.parse(row.DetectedObjects || 'null');
    return {...row,DetectedObjects:Array.isArray(objects) ? objects : null};
@@ -417,9 +466,9 @@ app.get('/api/media',async(req,res,next)=>{try {
   if (row.Kind!=='alert') return row;
   const events=JSON.parse(AlertEvents || 'null');
   const scenarios=Array.isArray(events) ? events.map(event=>event?.scenario).filter(s=>typeof s==='string' && s) : [];
-  return {...row,TimeSource:row.IncidentAt?'Incident':'Archived',Scenarios:[...new Set(scenarios.length ? scenarios : [row.Scenario].filter(s=>s && s!=='no_scenario_detected'))]};
+  return {...row,Timings:TimingJson ? JSON.parse(TimingJson) : null,TimeSource:row.IncidentAt?'Incident':'Archived',Scenarios:[...new Set(scenarios.length ? scenarios : [row.Scenario].filter(s=>s && s!=='no_scenario_detected'))]};
  });
- res.json({items,hasMore:rows.length>30,page});
+ res.json({items,hasMore:rows.length>30,page,timing:alerts?.recordsets[1]?.[0]});
 } catch(e){next(e);} });
 app.get('/api/content/:source/:device/:id',async(req,res,next)=>{try {
  const {source,device,id}=req.params; if(device.length>100 || id.length>100 || !['archive','alert'].includes(source) || (source==='archive'&&!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return res.sendStatus(400);
