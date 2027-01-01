@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from alert_outbox import AlertOutbox
@@ -65,9 +66,9 @@ def _run(outbox):
                 _wakeup.wait(5)
                 _wakeup.clear()
                 continue
-            path, camera, labels = item
+            path, camera, labels, queued_at = item
             try:
-                sent = bool(_send(Path(path), camera, labels))
+                sent = bool(_send(Path(path), camera, labels, queued_at))
             except Exception as exc:
                 logging.error('WhatsApp alert outcome uncertain (%s)', type(exc).__name__)
                 sent = False
@@ -80,7 +81,8 @@ def _run(outbox):
             _wakeup.clear()
 
 
-def _send(clip_path, camera, labels):
+def _send(clip_path, camera, labels, queued_at=None):
+    started_at = datetime.now(timezone.utc)
     ffmpeg = ffmpeg_executable()
     if not ffmpeg:
         logging.error('WhatsApp alert not sent: ffmpeg is unavailable')
@@ -116,6 +118,12 @@ def _send(clip_path, camera, labels):
         except (OSError, subprocess.SubprocessError):
             logging.exception('WhatsApp alert video preparation failed: %s', clip_path)
             return False
+        if queued_at is not None:
+            metadata['alert_timing'] = {
+                'queued_at': datetime.fromtimestamp(queued_at, timezone.utc).isoformat(),
+                'started_at': started_at.isoformat(),
+                'ready_at': datetime.now(timezone.utc).isoformat(),
+            }
         if not upload_clip(str(video), metadata):
             logging.error('WhatsApp object alert upload failed: %s', clip_path)
             return False

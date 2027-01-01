@@ -30,11 +30,11 @@ class AlertOutbox:
     def claim(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT path,camera,labels FROM alerts WHERE status='pending' ORDER BY updated LIMIT 1").fetchone()
+            row = db.execute("SELECT path,camera,labels,updated FROM alerts WHERE status='pending' ORDER BY updated LIMIT 1").fetchone()
             if row:
                 db.execute("UPDATE alerts SET status='sending', updated=? WHERE path=?", (time.time(), row[0]))
             db.commit()
-            return (row[0], row[1], json.loads(row[2])) if row else None
+            return (row[0], row[1], json.loads(row[2]), row[3]) if row else None
 
     def finish(self, path, sent):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:

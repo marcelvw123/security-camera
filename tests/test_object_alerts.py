@@ -52,8 +52,11 @@ class ObjectAlertTests(unittest.TestCase):
             finish_metadata(clip, trigger_offset_seconds=3.7, trigger_frame_index=37)
             snapshot = alert_frame_path(clip)
             snapshot.write_bytes(b"snapshot")
-            self.assertTrue(object_alerts._send(clip, 'Camera 801', ['car']))
+            self.assertTrue(object_alerts._send(clip, 'Camera 801', ['car'], 1700000000))
             metadata = upload.call_args.args[1]
+            timing = metadata['alert_timing']
+            self.assertEqual(timing['queued_at'], '2023-11-14T22:13:20+00:00')
+            self.assertLessEqual(timing['started_at'], timing['ready_at'])
             self.assertEqual(metadata['scenario'], 'object_detected')
             self.assertEqual(metadata['detected_objects'], ['car'])
             self.assertEqual(metadata['detection_frame_index'], 37)

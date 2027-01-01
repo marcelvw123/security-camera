@@ -1,4 +1,5 @@
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 from alert_outbox import AlertOutbox
@@ -8,9 +9,10 @@ class AlertOutboxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'alerts.db'
             queue = AlertOutbox(path)
-            queue.enqueue('/tmp/example-clip.mp4', '701', ['person'])
+            with patch('alert_outbox.time.time', return_value=1800000000.125):
+                queue.enqueue('/tmp/example-clip.mp4', '701', ['person'])
             queue = AlertOutbox(path)
-            self.assertEqual(queue.claim()[1:], ('701', ['person']))
+            self.assertEqual(queue.claim()[1:], ('701', ['person'], 1800000000.125))
             queue = AlertOutbox(path)
             self.assertEqual(queue.status('/tmp/example-clip.mp4'), 'unknown')
             self.assertIsNone(queue.claim())
