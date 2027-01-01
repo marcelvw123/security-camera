@@ -437,6 +437,12 @@ function render(data) {
     const media = document.createElement('small');
     media.textContent = (test.image ? 'Image' : 'Clip') + (test.camera_channel ? ' · Channel ' + test.camera_channel : '');
     caseCell.append(media);
+    if (test.archive_source?.filename) {
+      const filename = document.createElement('small');
+      filename.textContent = test.archive_source.filename;
+      filename.style.overflowWrap = 'anywhere';
+      caseCell.append(filename);
+    }
     const runCase = document.createElement('button');
     runCase.type = 'button';
     runCase.textContent = 'Run case';
@@ -580,8 +586,20 @@ $('download').onclick = () => {
   link.href = url; link.download = 'replay-report.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
+// Archive saves happen outside this dashboard. Reload the shared list on
+// entry and return, keeping ordinary progress polls local.
+let reloadCases = true;
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) reloadCases = true;
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) reloadCases = true;
+});
 (async function poll() {
-  await refresh(false, true);
+  const force = reloadCases && !document.hidden && !pendingAction && current?.phase !== 'running';
+  if (force) reloadCases = false;
+  await refresh(force, true);
+  if (force && current?.phase === 'running') reloadCases = true;
   setTimeout(poll, 1250);
 })();
 </script>

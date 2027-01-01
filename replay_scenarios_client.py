@@ -28,9 +28,21 @@ def load_scenarios():
     return scenario_request('/replay/scenarios')
 
 
+def _fixture_chunks(stream, remaining):
+    # A browser waits for our response before closing its request socket.
+    # Stop at Content-Length instead of waiting for EOF.
+    while remaining > 0:
+        chunk = stream.read(min(remaining, 64 * 1024))
+        if not chunk:
+            raise ValueError('The upload ended before the entire file was received.')
+        remaining -= len(chunk)
+        yield chunk
+
+
 def upload_fixture(fields, stream, size, *, device=None, scenario=None, timeout=120):
     headers = {'Content-Type': 'application/octet-stream', 'Content-Length': str(size)}
     if scenario is not None:
         headers['X-Replay-Scenario'] = base64.b64encode(json.dumps(scenario).encode()).decode()
-    return scenario_request('/replay/fixtures?' + urlencode(fields), body=stream, method='POST',
+    return scenario_request('/replay/fixtures?' + urlencode(fields),
+                            body=_fixture_chunks(stream, size), method='POST',
                             headers=headers, device=device, timeout=timeout)
