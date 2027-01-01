@@ -43,6 +43,18 @@ class DetectorGeometryTests(unittest.TestCase):
         with patch.dict('os.environ', DETECTOR_VIEW_PROFILES='broken'):
             self.assertEqual(load_profiles(), {})
 
+    def test_auto_wide_stream_uses_zoom_without_stretching(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        geometry = StreamGeometry({}, self.url, 'manual:301', 'direct')
+        for sar in (None, Fraction(1)):
+            self.assertIs(geometry.normalize(frame, sar, 'auto'), frame)
+            view = MotionView(Mock(), [(70, 80, 40, 50)], geometry.view)
+            self.assertIsNotNone(view.window(frame))
+        geometry.resolve(frame, None, 'native')
+        self.assertIsNone(geometry.view)
+        geometry.resolve(frame[:, :960], None, 'auto')
+        self.assertIsNone(geometry.view)
+
     def test_decoded_dimensions_alone_do_not_select_a_ratio(self):
         frame = np.zeros(self.shape, np.uint8)
         direct = StreamGeometry({}, self.url, 'manual:301', 'direct')

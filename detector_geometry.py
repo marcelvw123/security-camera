@@ -121,6 +121,11 @@ class StreamGeometry:
                 key = stream_key(self.url, self.camera, self.role, shape)
                 profiles = {} if choice == 'auto' else {key: {'display': choice}}
             self.view = resolve_view(profiles, self.url, self.camera, self.role, shape, sar)
+            # Auto can tile a wide unscaled stream without guessing a new display ratio.
+            ratio = shape[1] / shape[0]
+            if choice == 'auto' and not self.view and sar in (None, 1) and 1.5 <= ratio <= 2.5:
+                self.view = dict(display_ratio=ratio, source='decoded', mirror=False,
+                                 sample_aspect_ratio=str(sar) if sar else None)
             self.last_key = (shape, sar, choice)
             if self.view:
                 target = shape[0] * self.view['display_ratio']
