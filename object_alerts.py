@@ -47,7 +47,7 @@ def start_alert_worker(on_accepted=None):
 _lead_ins = {}
 
 
-def queue_preview(path, camera, preroll, timestamp):
+def queue_preview(path, camera, preroll, timestamp, samples=()):
     data = load_metadata(path) or {}
     events = data.get('alert_events') or []
     if not events or events[0].get('scenario') != 'instant_human' or not alert_frame_path(path).is_file():
@@ -65,7 +65,7 @@ def queue_preview(path, camera, preroll, timestamp):
     with _lock:
         if len(_lead_ins) >= 4:
             _lead_ins.pop(next(iter(_lead_ins)))
-        _lead_ins[key] = frames[::-1]
+        _lead_ins[key] = frames[::-1], samples
     queue_object_alert(path, camera, data['alert_objects'])
 
 
@@ -142,7 +142,7 @@ def _send(clip_path, camera, labels, queued_at=None):
     data = load_metadata(clip_path) or {}
     preview = data.get('recording', False)
     with _lock:
-        lead = _lead_ins.pop(clip_path.resolve(), [])
+        lead, samples = _lead_ins.pop(clip_path.resolve(), ([], ()))
     ffmpeg = ffmpeg_executable()
     if not ffmpeg:
         if preview:
@@ -168,6 +168,9 @@ def _send(clip_path, camera, labels, queued_at=None):
     frame = alert_frame_path(clip_path)
     if frame.is_file():
         metadata['detection_frame_jpeg_path'] = frame
+        if len(samples) > 1:
+            from alert_evidence import prepare
+            metadata['alert_collage'] = prepare(samples)
     with tempfile.TemporaryDirectory(prefix='securitycamera-alert-') as folder:
         video = Path(folder) / clip_path.name
         source = ['-i', str(clip_path)]

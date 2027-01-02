@@ -20,6 +20,8 @@ Matching uses positions, not vehicle identity. An unseen swap in the same place 
 
 When WhatsApp alerts are enabled, a confirmed person triggers a three-second H.264 preview while the full recording continues. The preview includes up to two seconds of buffered footage and holds the confirmed frame for the remaining time. The API applies the existing assessment and recipient rules. Camera Archive keeps the full recording.
 
+When the API advertises image alerts, the Pi uses the confirmation JPEG or a collage with up to two earlier detector observations from the same camera. The main panel is the confirmation, with context in time order below. Earlier views require a nearby person detection and meaningful positional change. The match is spatial and does not establish identity. Unsampled pre-roll is never used as a collage panel. Composition runs alongside video preparation. The upload never waits for another frame or for a pending collage render. Only the trigger JPEG survives restart.
+
 The outbox uses the recording path for both submissions. A failed preview encode, a known upload failure before completion, or a negative or unavailable assessment that did not notify allows the completed clip to go through normal assessment. A missing completion response leaves the outcome unknown and prevents an automatic duplicate send.
  Each area rearms after a clear sample at least two seconds after its last person detection. The shared detector keeps one locked waiting frame per camera and may drop samples under load.
 

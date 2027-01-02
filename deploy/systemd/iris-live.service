@@ -1,0 +1,20 @@
+[Unit]
+Description=Iris live camera viewer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/securitycamera
+EnvironmentFile=%h/securitycamera/.env
+EnvironmentFile=%h/.config/iris-live.env
+ExecStart=%h/.venvs/iris-live/bin/python %h/securitycamera/live/iris_live.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

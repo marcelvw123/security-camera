@@ -139,7 +139,7 @@ def build_upload_url_request(
         "size_bytes": upload_file_path.stat().st_size,
         "created_at": datetime.now(timezone.utc).isoformat(),
         **{key: value for key, value in metadata.items()
-           if key not in ("detection_frame_index", "detection_frame_path", "detection_frame_jpeg_path")},
+           if key not in ("alert_collage", "detection_frame_index", "detection_frame_path", "detection_frame_jpeg_path")},
     }
     if container:
         payload["container"] = container
@@ -242,7 +242,18 @@ def complete_clip_upload(
             logging.warning("Unable to read the original detection image")
     if image is None and metadata.get("detection_frame_path") is not None:
         image = encode_detection_frame(metadata["detection_frame_path"])
-    if image:
+    if image and upload_details.get("accept_alert_image") is True:
+        # A slow or failed optional render must never hold up clip assessment.
+        collage = metadata.get("alert_collage")
+        if collage is not None and collage.done():
+            try:
+                jpeg = collage.result(timeout=0)
+                if jpeg:
+                    image = base64.b64encode(jpeg).decode("ascii")
+            except Exception:
+                logging.warning("Using the confirmed image without optional context")
+        payload["alert_image_jpeg"] = image
+    elif image:
         payload["detection_frame_jpeg"] = image
     elif metadata.get("detection_frame_index") is not None:
         payload["detection_frame_index"] = metadata["detection_frame_index"]

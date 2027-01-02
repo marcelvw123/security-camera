@@ -1,6 +1,6 @@
 # Explicit runtime allowlist shared by Connect and manual installations.
 runtime_files=(
-  activity_view.py alert_outbox.py analyzed_frames.py app_config.py archive_client.py
+  activity_view.py alert_evidence.py alert_outbox.py analyzed_frames.py app_config.py archive_client.py
   archive_manager.py archive_outbox.py archive_transport.py arm_detector.py
   assessment-view.js camera_discovery.py camera_registry.py clip_replay.py
   cloud_upload.py detector_geometry.py gate_view.py gemma_clip_test.py

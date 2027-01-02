@@ -355,6 +355,7 @@ class PriorityAreaGate:
         self.previous = {}
         self.occupied = {}
         self.overnight = None
+        self.confirmed = []
 
     def configure(self, areas):
         configured = {tuple(area) for area in areas}
@@ -362,6 +363,7 @@ class PriorityAreaGate:
         self.occupied = {key: seen for key, seen in self.occupied.items() if key in configured}
 
     def update(self, configured_areas, timestamp, details):
+        self.confirmed = []
         captured_at = details.get('captured_at')
         areas, overnight = priority_areas_for_sample(configured_areas, captured_at)
         if details.get('instant_areas', []) != areas:
@@ -398,6 +400,7 @@ class PriorityAreaGate:
                 triggered.append(area)
                 confirmed.extend(matches)
         if triggered:
+            self.confirmed = confirmed
             event = instant_human_event(areas, triggered, confirmed, captured_at)
             if overnight:
                 event['reason'] = 'Person confirmed in the full scene overnight'
@@ -426,6 +429,7 @@ class ObjectClipRecorder:
         self.finalizer = ClipFinalizer()
         self.last_motion_event = {}
         self.priority_area_gate = PriorityAreaGate()
+        self.alert_window = None
         self.vehicle_gate = MovingObjectGate()
         self.memory = VehicleMemory(vehicle_database, camera) if vehicle_database else None
         self.next_survey = 0
@@ -453,6 +457,7 @@ class ObjectClipRecorder:
             self.next_survey = now + (SURVEY_SECONDS if queued else 2)
         found = []
         checked = []
+        alert_samples = ()
         if result is not None and result[0] <= now:
             timestamp, _width, detections = result[:3]
             captured = result[3] if len(result) > 3 else None
@@ -461,6 +466,18 @@ class ObjectClipRecorder:
             details = crop_result or {}
             survey = details.get('survey', False)
             events = [] if survey else self.priority_area_gate.update(areas, timestamp, details)
+            if not survey and self.send_alerts:
+                from object_alerts import alerts_enabled
+                if alerts_enabled():
+                    try:
+                        from alert_evidence import EvidenceWindow
+                        if self.alert_window is None:
+                            self.alert_window = EvidenceWindow()
+                        alert_samples = self.alert_window.observe(timestamp, captured, details,
+                                                                  self.priority_area_gate.confirmed)
+                    except Exception:
+                        logging.warning('Optional alert context unavailable', exc_info=True)
+                        self.alert_window = None
             boxes = [{'label': d[0], 'box': d[1], 'confidence': d[2]} for d in detections]
             # Raw detections and the TV overlay stay intact. Match in the original
             # inference geometry, before the display rescale used for evidence.
@@ -558,7 +575,7 @@ class ObjectClipRecorder:
                 if alerts_enabled():
                     from cloud_upload import save_alert_frame
                     save_alert_frame(self.writer.path, captured)
-                    queue_preview(self.writer.path, self.alert_camera, self.preroll, exact_trigger[0])
+                    queue_preview(self.writer.path, self.alert_camera, self.preroll, exact_trigger[0], alert_samples)
         if self.writer:
             if now >= self.next_disk_check:
                 self.next_disk_check = now + 5
